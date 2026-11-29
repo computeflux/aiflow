@@ -232,6 +232,13 @@ func runGateway(args []string) int {
 		return &agent.BoardTurnInfo{UserID: userID, JWT: jwt}
 	})
 
+	// [workflow-fork] 渠道原生 bot 身份：telegram / X 等平台发送者经 auth
+	// /internal/bot-token 换取带 can_view / can_write 的 workflow 身份。
+	// AUTH_URL / AUTH_BOT_TOKEN_SECRET 未配置时（nil）保持旧行为。
+	if botResolver := wfconfig.NewBotIdentityResolverFromEnv(); botResolver != nil {
+		agent.SetBotTurnResolver(botResolver.Resolve)
+	}
+
 	rt.mediaStore = media.NewFileMediaStoreWithCleanup(mediaCleanerConfig(cfg))
 	rt.mediaStore.Start()
 	defer rt.mediaStore.Stop()

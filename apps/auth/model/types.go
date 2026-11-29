@@ -133,3 +133,24 @@ type ErrorLog struct {
 }
 
 func (ErrorLog) TableName() string { return "error_logs" }
+
+// AIBotAccount AI 机器人渠道账号（渠道原生账号，不关联 auth_users）。
+// 每个 (channel, platform_user_id) 唯一；Subject 是签发给 bot 的 JWT sub。
+type AIBotAccount struct {
+	ID             string `gorm:"primaryKey;size:26" json:"id"`
+	Channel        string `gorm:"size:32;not null;index:idx_ai_bot_channel_user,unique" json:"channel"`
+	PlatformUserID string `gorm:"size:128;not null;index:idx_ai_bot_channel_user,unique" json:"platform_user_id"`
+	DisplayName    string `gorm:"size:128" json:"display_name"`
+	Subject        string `gorm:"size:128;not null;uniqueIndex" json:"subject"`
+	RolesCSV       string `gorm:"column:roles;size:255" json:"roles"` // 逗号分隔角色
+	// 注意：不要给 CanView/Enabled 写 gorm default:true —— GORM 在 Create 时
+	// 会省略带默认值的零值字段，导致显式 false 被 DB 默认值覆盖。默认值由
+	// service.Create 在入参缺省时补 true。
+	CanView   bool      `gorm:"not null" json:"can_view"`
+	CanWrite  bool      `gorm:"not null" json:"can_write"`
+	Enabled   bool      `gorm:"not null" json:"enabled"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (AIBotAccount) TableName() string { return "auth_ai_bot_accounts" }

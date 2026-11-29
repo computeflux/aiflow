@@ -57,13 +57,14 @@ func main() {
 	users := service.NewUserSvc(db, cfg, audit)
 	session := service.NewSession(db, cfg, signer, audit)
 	rbac := service.NewRBAC(db, audit)
+	bots := service.NewAIBotAccountSvc(db)
 	login := service.NewLogin(otp, oauth, users, session)
 	wallet := service.NewWalletLogin(users, session, cfg)
 	authn := middleware.NewAuthn(cfg, signer, session)
 
 	h := &handler.Handler{
 		Cfg: cfg, DB: db, Signer: signer,
-		Login: login, Wallet: wallet, Otp: otp, Session: session, Users: users, RBAC: rbac, Audit: audit,
+		Login: login, Wallet: wallet, Otp: otp, Session: session, Users: users, RBAC: rbac, Bots: bots, Audit: audit,
 	}
 
 	r := gin.New()
@@ -73,7 +74,7 @@ func main() {
 	r.Use(cors.New(cors.Config{
 		AllowOrigins:     cfg.CORSOrigins(),
 		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "Authorization", "X-Admin-Token"},
+		AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "Authorization", "X-Admin-Token", "X-Bot-Token-Secret"},
 		AllowCredentials: false,
 		MaxAge:           12 * time.Hour,
 	}))
@@ -94,6 +95,9 @@ func main() {
 	r.POST("/social/:provider", h.Social)
 	r.POST("/refresh", h.Refresh)
 	r.POST("/gql", h.GQL) // web3auth SDK 兼容层（GraphQL mutations）
+
+	// 内部 bot token 铸造（不受 RequireAdmin 约束，用 X-Bot-Token-Secret 共享密钥）
+	r.POST("/internal/bot-token", h.BotToken)
 
 	// 会话（需 Bearer）
 	g := r.Group("/", authn.RequireAuth())
@@ -128,6 +132,12 @@ func main() {
 
 	// 审计（需管理员）
 	a.GET("/audit", h.ListAudit)
+
+	// AI 机器人渠道账号管理（需管理员）
+	a.GET("/ai-bots", h.ListAIBots)
+	a.POST("/ai-bots", h.CreateAIBot)
+	a.PUT("/ai-bots/:id", h.UpdateAIBot)
+	a.DELETE("/ai-bots/:id", h.DeleteAIBot)
 
 	// 后台清理：过期黑名单 / refresh / OTP（10min）
 	go func() {

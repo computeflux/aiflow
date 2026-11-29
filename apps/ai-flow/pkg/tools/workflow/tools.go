@@ -85,14 +85,20 @@ func wrapUntrusted(s string) string {
 	return "<untrusted_data>\n" + s + "\n</untrusted_data>"
 }
 
-// executeWithAuth runs fn with a context carrying the user JWT. The P3
-// identity work item injects the end-user JWT into the tool-execution
-// context under workflow.ContextKeyJWT; all workflow-api endpoints are
-// requireAuth(), so a missing token is rejected here with an actionable
-// error instead of surfacing as a bare upstream 401. [workflow-fork] P2-3.
+// executeWithAuth runs fn with a context carrying an authenticated workflow
+// identity. The P3 identity work item injects the end-user JWT into the
+// tool-execution context; channel-native turns carry a bot identity
+// (BotAccount=true) with per-account permissions. All workflow-api endpoints
+// are requireAuth(), so a missing identity (or a bot account without
+// can_view) is rejected here with an actionable error instead of surfacing as
+// a bare upstream 401. [workflow-fork] P2-3 / channel bot identity.
 func executeWithAuth(ctx context.Context, fn func(ctx context.Context) *tools.ToolResult) *tools.ToolResult {
-	if strings.TrimSpace(workflow.JWTFromContext(ctx)) == "" {
-		return tools.ErrorResult("workflow api: no user token in request context (identity passthrough not established for this session); ask the user to retry from an authenticated board session")
+	id, err := workflow.RequireIdentity(ctx)
+	if err != nil {
+		return tools.ErrorResult(err.Error())
+	}
+	if err := workflow.RequireCanView(id); err != nil {
+		return tools.ErrorResult(err.Error())
 	}
 	return fn(ctx)
 }

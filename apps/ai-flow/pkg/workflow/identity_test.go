@@ -146,3 +146,63 @@ func TestRoleList(t *testing.T) {
 		t.Fatalf("roleList trim/filter failed: %q", got)
 	}
 }
+
+// [workflow-fork] channel-native bot permission bits.
+func TestRequireCanViewWrite(t *testing.T) {
+	if err := RequireCanView(nil); !errors.Is(err, ErrNoIdentity) {
+		t.Fatalf("nil identity: expected ErrNoIdentity, got %v", err)
+	}
+	if err := RequireCanWrite(nil); !errors.Is(err, ErrNoIdentity) {
+		t.Fatalf("nil identity: expected ErrNoIdentity, got %v", err)
+	}
+
+	// Board / browser users (BotAccount=false) are unaffected.
+	board := &Identity{UserID: "u-1", JWT: "jwt"}
+	if err := RequireCanView(board); err != nil {
+		t.Fatalf("board view: %v", err)
+	}
+	if err := RequireCanWrite(board); err != nil {
+		t.Fatalf("board write: %v", err)
+	}
+
+	// Bot accounts are gated by their per-account bits.
+	botView := &Identity{UserID: "bot:telegram:123", JWT: "jwt", BotAccount: true, CanView: true, CanWrite: false}
+	if err := RequireCanView(botView); err != nil {
+		t.Fatalf("bot view: %v", err)
+	}
+	werr := RequireCanWrite(botView)
+	if werr == nil || !strings.Contains(werr.Error(), "can_write=false") {
+		t.Fatalf("bot write denial must mention can_write=false: %v", werr)
+	}
+
+	botNoView := &Identity{UserID: "bot:telegram:123", JWT: "jwt", BotAccount: true, CanView: false, CanWrite: true}
+	verr := RequireCanView(botNoView)
+	if verr == nil || !strings.Contains(verr.Error(), "can_view=false") {
+		t.Fatalf("bot view denial must mention can_view=false: %v", verr)
+	}
+	if err := RequireCanWrite(botNoView); err != nil {
+		t.Fatalf("bot write with can_write=true: %v", err)
+	}
+}
+
+func TestIdentityErrorContext(t *testing.T) {
+	if err := IdentityErrorFromContext(context.Background()); err != nil {
+		t.Fatalf("empty ctx: %v", err)
+	}
+	if ctx := WithIdentityError(context.Background(), nil); IdentityErrorFromContext(ctx) != nil {
+		t.Fatal("nil error must not be stored")
+	}
+
+	ctx := WithIdentityError(context.Background(), ErrBotAccountUnregistered)
+	if _, err := RequireIdentity(ctx); !errors.Is(err, ErrBotAccountUnregistered) {
+		t.Fatalf("RequireIdentity must surface the resolver error, got %v", err)
+	}
+
+	// A real identity must not hide a resolver error: the error wins so the
+	// user is told to register the account instead of hitting an opaque 401.
+	ctx = WithIdentityError(ctx, ErrBotAccountUnregistered)
+	ctx = WithIdentity(ctx, &Identity{UserID: "u-1", JWT: "jwt"})
+	if _, err := RequireIdentity(ctx); !errors.Is(err, ErrBotAccountUnregistered) {
+		t.Fatalf("resolver error must win over injected identity, got %v", err)
+	}
+}

@@ -1,6 +1,6 @@
 import { Link, useLocation } from "react-router-dom";
 import { useEffect, useRef, useState } from "react";
-import { Box, Mail, Server, Check, ArrowLeftRight, Workflow, FileText, User as UserIcon, LogIn, LogOut, type LucideIcon } from "lucide-react";
+import { Box, Mail, Server, Check, ArrowLeftRight, Workflow, FileText, User as UserIcon, Bot, LogIn, LogOut, type LucideIcon } from "lucide-react";
 import { useAuth } from "../hooks/useAuth";
 import { redirectToLogin } from "../sso";
 
@@ -42,7 +42,16 @@ export interface NavItem {
 // items 由各服务传入自己的导航子集（board 拆分为多独立服务后，
 // 每个服务只渲染自己功能域的页面；顶部"切换服务"下拉仍列全部服务）。
 // showUsers："用户管理"入口仅在运维中心（board-ops）展示（且需 admin），其他服务不传。
-export function Sidebar({ items, showUsers }: { items: NavItem[]; showUsers?: boolean }) {
+// showBotAccounts："Bot 账户"入口同理（仅运维中心且需 admin）。
+export function Sidebar({
+  items,
+  showUsers,
+  showBotAccounts,
+}: {
+  items: NavItem[];
+  showUsers?: boolean;
+  showBotAccounts?: boolean;
+}) {
   const location = useLocation();
   const [services, setServices] = useState<ServiceEntry[]>([]);
   const [open, setOpen] = useState(false);
@@ -99,8 +108,12 @@ export function Sidebar({ items, showUsers }: { items: NavItem[]; showUsers?: bo
   const { isConnected, user } = useAuth();
   const isAdmin = !!isConnected && user?.roles.includes("admin");
 
-  // 用户管理仅运维中心（board-ops，showUsers）且 admin 可见
-  const navItems = [...items, ...(showUsers && isAdmin ? [{ path: "/users", label: "用户管理", icon: UserIcon }] : [])];
+  // 用户管理 / Bot 账户仅运维中心（board-ops，showUsers / showBotAccounts）且 admin 可见
+  const navItems = [
+    ...items,
+    ...(showUsers && isAdmin ? [{ path: "/users", label: "用户管理", icon: UserIcon }] : []),
+    ...(showBotAccounts && isAdmin ? [{ path: "/ai-bots", label: "Bot 账户", icon: Bot }] : []),
+  ];
 
   // 单入口 SPA：当前路径首段即当前板块前缀（/ops /product /content /email）；
   // item.path 是板块相对路径（"/"、"/skills"...），渲染时拼上当前板块前缀，

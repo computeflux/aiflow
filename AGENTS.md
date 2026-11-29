@@ -140,3 +140,8 @@ docker compose ps               # 全部 healthy 即就绪
 - NEVER output `<｜DSML｜ calls>`, `<｜DSML｜ invoke>`, XML tags, or any tool call syntax inside your `<think>` reasoning block.
 - Complete your entire reasoning process and close the `</think>` tag BEFORE invoking any tools.
 - Use ONLY standard structured tool calls provided by the system schema.
+
+# Tool Output & Write Size Rules
+- Cap command output (`head -n`, `tail -n`, `--tail=200`, `timeout`). Never dump full logs, huge HTML/JSON, or unbounded process trees into the thread.
+- Never emit a huge `write_file`. Use `edit_file` for focused changes; create long files in chunks of at most ~100 lines per call.
+- Keep threads short. If a thread passes ~50k tokens or a task is finished, start a new thread or compact before continuing.

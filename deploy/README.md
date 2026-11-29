@@ -100,6 +100,9 @@ docker logs <svc>                               # 日志
     （preview→confirm）的确认令牌 HMAC 密钥（`apps/ai-flow/pkg/workflow/approval.go`）。缺失时写工具
     fail-closed 全部拒绝（报错「两阶段确认未配置（缺少 PICOCLAW_APPROVAL_SECRET）」）。仅 ai-flow 一个进程
     内签/验，无需同步给其他服务；轮换只会让已签发未使用的 5 分钟令牌失效。
+  - `AUTH_BOT_TOKEN_SECRET=<openssl rand -hex 32>`（**必配**，启用渠道 bot 账号）：auth 的
+    `POST /internal/bot-token` 与 ai-flow 共享。ai-flow 用 `(channel, sender_id)` 换短期 JWT，
+    让 Telegram / Discord / 飞书等渠道用户在 `/ops/ai-bots` 授权后查看/修改看板；空则端点 503。
 - **compose 级变量**（SYNAPSE_* 等）在 `deploy/.env`。
 - **MySQL 字符集**：服务端 `--character-set-server=utf8mb4`（infra/mysql.yml command），客户端由 `config/mysql/utf8mb4.cnf`
   （挂到 `/etc/mysql/conf.d/`）默认 utf8mb4。

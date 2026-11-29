@@ -17,6 +17,7 @@
   - 后端（主项目）：`internal/authn`（JWKS 本地验签中间件，kid 缓存 TTL 1h）；`cmd/api` 敏感路由接入——审批/发布 `requireRole(admin, board_approver)`，工作流 cancel/看板/卡片/定时任务 `requireAuth()`，terminate/发信商/X 账号/技能等 `requireRole(admin)`；`AUTH_URL` 为空时直通（兼容未部署 auth 的环境）
   - 前端（board）：引入 `@wetee/web3auth`（file: 依赖）+ `src/auth.tsx`（AuthProvider，backendUrl → :8008，登录后拉 /me 暴露 roles）；`api.ts` 的 request 自动带 Bearer + 401 静默续期重放；Sidebar 底部登录/登出；`VITE_AUTH_API_URL` 可覆盖
 - **用户管理**：`POST /users`（手动添加用户：email 必填 + name + roles，如预创建管理员；创建后该邮箱首次 OTP 登录自动合并到本用户）；`GET /users` 列表含 roles；`DELETE /users/:id` 禁止删除自己（自删保护）。board 前端 `pages/Users.tsx`（`/users` 路由，仅 admin 可见）：查看/添加/删除管理员
+- **AI Bot 渠道账号**（`/ops/ai-bots`，渠道原生、不关联 auth_users）：表 `auth_ai_bot_accounts`（`channel` + `platform_user_id` 唯一，`subject`/`roles`/`can_view`/`can_write`/`enabled`）；admin CRUD `GET/POST/PUT/DELETE /ai-bots`；内部签发 `POST /internal/bot-token`（`X-Bot-Token-Secret` = `AUTH_BOT_TOKEN_SECRET`，空则 503），只给 enabled 账号签发短期 JWT（roles/can_view/can_write 来自账号行），供 ai-flow 在 Telegram/Discord/飞书等渠道换身份
 
 ## 约定
 - 遵循仓库根级约定（见上级 `AGENTS.md`）。

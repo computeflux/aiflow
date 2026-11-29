@@ -32,9 +32,10 @@ type Config struct {
 	AuthRefreshTTLSec     int    `env:"AUTH_REFRESH_TTL_SEC" envDefault:"2592000"`
 
 	// 管理：X-Admin-Token（服务间管理操作）+ 首个管理员邮箱（首次登录自动授 admin）。
-	AuthAdminToken  string `env:"AUTH_ADMIN_TOKEN"`
-	AuthAdminEmail  string `env:"AUTH_ADMIN_EMAIL"`
-	AuthAdminWallet string `env:"AUTH_ADMIN_WALLET"`
+	AuthAdminToken     string `env:"AUTH_ADMIN_TOKEN"`
+	AuthAdminEmail     string `env:"AUTH_ADMIN_EMAIL"`
+	AuthAdminWallet    string `env:"AUTH_ADMIN_WALLET"`
+	AuthBotTokenSecret string `env:"AUTH_BOT_TOKEN_SECRET"` // 内部 bot token 铸造端点共享密钥（空则端点禁用）
 
 	// CORS 允许的跨域源（逗号分隔；留空则 *，不开 credentials——鉴权走 Bearer 头）。
 	AuthCORSOrigins string `env:"AUTH_CORS_ORIGINS"`

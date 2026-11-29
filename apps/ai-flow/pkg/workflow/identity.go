@@ -34,6 +34,10 @@ var (
 	ErrNoIdentity = errors.New("workflow identity missing: 未登录/缺 JWT（请求未经过鉴权网关注入身份，请登录后重试）")
 	// ErrNoJWT: identity exists in ctx but carries no JWT token.
 	ErrNoJWT = errors.New("workflow identity missing JWT: 未登录/缺 JWT（缺少 Authorization Bearer token，请登录后重试）")
+	// ErrBotAccountUnregistered: the channel-native sender (telegram / X …)
+	// has no enabled bot account bound to a workflow identity. Callers wrap it
+	// with the channel + platform user id via fmt.Errorf("%w …").
+	ErrBotAccountUnregistered = errors.New("该渠道账号尚未登记或已停用，请让管理员在 /ops/ai-bots 中添加并启用")
 )
 
 // Identity is the caller identity carried through the request context.
@@ -52,6 +56,15 @@ type Identity struct {
 	Roles []string
 	// JWT is the raw bearer token (without the "Bearer " scheme prefix).
 	JWT string
+	// BotAccount marks an identity resolved from a channel-native bot
+	// account (telegram / X / … platform sender → auth /internal/bot-token)
+	// instead of a browser / board user. Bot accounts are gated by
+	// CanView / CanWrite rather than JWT role checks.
+	BotAccount bool
+	// CanView / CanWrite mirror the bot account's per-account permissions
+	// granted in /ops/ai-bots; only meaningful when BotAccount is true.
+	CanView  bool
+	CanWrite bool
 }
 
 // identityCtxKey is an unexported context key type — collision-free and only
@@ -87,9 +100,37 @@ func IdentityFromContext(ctx context.Context) (*Identity, error) {
 	return id, nil
 }
 
+// identityErrCtxKey is an unexported context key for a resolver failure
+// (e.g. an unregistered channel account). It lets runTurn surface a clear
+// tool error ("账号尚未登记") instead of the generic "no user token".
+type identityErrCtxKey struct{}
+
+// WithIdentityError attaches a resolver error to ctx. A nil error (or ctx)
+// leaves the context unchanged.
+func WithIdentityError(ctx context.Context, err error) context.Context {
+	if ctx == nil || err == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, identityErrCtxKey{}, err)
+}
+
+// IdentityErrorFromContext returns the resolver error carried by ctx, if any.
+func IdentityErrorFromContext(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	err, _ := ctx.Value(identityErrCtxKey{}).(error)
+	return err
+}
+
 // RequireIdentity returns the identity from ctx or a descriptive error
 // (never panics). Use it in every workflow tool Execute that needs a user.
+// A context-carried resolver error (unregistered / disabled channel account)
+// wins over the generic missing-identity errors.
 func RequireIdentity(ctx context.Context) (*Identity, error) {
+	if err := IdentityErrorFromContext(ctx); err != nil {
+		return nil, err
+	}
 	id, err := IdentityFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -129,6 +170,31 @@ func RequireRole(id *Identity, role string) error {
 		"workflow permission denied: 越权操作被拒绝，该操作需要 %q 角色（当前用户 %s 角色：%s），请切换到具备该角色的账号后重试",
 		role, id.UserID, strings.Join(roleList(id.Roles), " / "),
 	)
+}
+
+// RequireCanView gates read access. Board / browser users (BotAccount=false)
+// always pass — their authorization is decided by apps/auth. Bot accounts
+// must have can_view=true on their /ops/ai-bots record.
+func RequireCanView(id *Identity) error {
+	if id == nil {
+		return ErrNoIdentity
+	}
+	if id.BotAccount && !id.CanView {
+		return errors.New("workflow permission denied: 该 bot 账号无查看权限（can_view=false），请让管理员在 /ops/ai-bots 开启")
+	}
+	return nil
+}
+
+// RequireCanWrite gates write access with the same board-user exemption as
+// RequireCanView: bot accounts must have can_write=true.
+func RequireCanWrite(id *Identity) error {
+	if id == nil {
+		return ErrNoIdentity
+	}
+	if id.BotAccount && !id.CanWrite {
+		return errors.New("workflow permission denied: 该 bot 账号无写入权限（can_write=false），请让管理员在 /ops/ai-bots 开启")
+	}
+	return nil
 }
 
 // HasRole reports whether id carries the role (exact match after trimming).

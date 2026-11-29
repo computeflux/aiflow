@@ -695,6 +695,48 @@ func previewTokenNoT(t *testing.T, tool toolsIface, ctx context.Context, args ma
 
 // --- helpers -------------------------------------------------------------
 
+// botIdentityCtx returns a channel-native bot identity with explicit
+// can_view / can_write bits (as issued by auth /internal/bot-token).
+func botIdentityCtx(canView, canWrite bool) context.Context {
+	return workflow.WithIdentity(context.Background(), &workflow.Identity{
+		UserID:     "bot:telegram:123",
+		Roles:      []string{"user"},
+		JWT:        "bot-jwt",
+		BotAccount: true,
+		CanView:    canView,
+		CanWrite:   canWrite,
+	})
+}
+
+// TestWriteTools_BotPermissionGating: runTwoPhase enforces can_write on bot
+// identities in BOTH phases; board users (BotAccount=false) are unaffected.
+func TestWriteTools_BotPermissionGating(t *testing.T) {
+	c, api := newRecAPI(t, nil)
+	deps := newDeps("test-secret", c)
+	tool := NewCardWriteTool(deps)
+	args := map[string]any{"action": ActionUpdate, "id": float64(214), "title": "新标题"}
+
+	res := tool.Execute(botIdentityCtx(true, false), args)
+	if !res.IsError || !strings.Contains(res.ForLLM, "can_write=false") {
+		t.Fatalf("bot without can_write must be denied, got: %q", res.ForLLM)
+	}
+	if writes := api.writes(); len(writes) != 0 {
+		t.Fatalf("denied bot issued %d writes: %+v", len(writes), writes)
+	}
+
+	// can_write=true reaches the preview phase (still no real API write).
+	res = tool.Execute(botIdentityCtx(true, true), args)
+	if res.IsError {
+		t.Fatalf("bot with can_write preview failed: %s", res.ForLLM)
+	}
+	if !strings.Contains(res.ForLLM, "[preview]") {
+		t.Fatalf("expected preview payload, got: %q", res.ForLLM)
+	}
+	if writes := api.writes(); len(writes) != 0 {
+		t.Fatalf("preview issued %d writes: %+v", len(writes), writes)
+	}
+}
+
 func mergeArgs(base map[string]any, extra map[string]any) map[string]any {
 	out := make(map[string]any, len(base)+len(extra))
 	for k, v := range base {

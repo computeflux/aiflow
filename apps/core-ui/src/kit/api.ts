@@ -133,6 +133,60 @@ export function deleteAuthUser(id: string): Promise<{ ok: boolean }> {
   return authRequest(`/users/${id}`, { method: "DELETE" });
 }
 
+// ---- 渠道原生 AI Bot 账户（ai-flow bot 账号，不绑定 auth 用户 / 无钱包邮箱）----
+// 同样是 auth :8008 的 admin 接口，走 authRequest（Bearer + 401 续期）。
+export interface AIBotAccount {
+  id: string;
+  channel: string;
+  platform_user_id: string;
+  display_name: string;
+  subject: string;
+  roles: string[];
+  can_view: boolean;
+  can_write: boolean;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AIBotInput {
+  channel: string;
+  platform_user_id: string;
+  display_name: string;
+  roles: string[];
+  can_view: boolean;
+  can_write: boolean;
+  enabled: boolean;
+}
+
+export function listAIBots(params: { channel?: string; q?: string } = {}): Promise<{ items: AIBotAccount[] }> {
+  const qs = new URLSearchParams();
+  if (params.channel) qs.set("channel", params.channel);
+  if (params.q) qs.set("q", params.q);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return authRequest(`/ai-bots${suffix}`);
+}
+
+export function createAIBot(input: AIBotInput): Promise<AIBotAccount> {
+  return authRequest("/ai-bots", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateAIBot(id: string, input: Partial<AIBotInput>): Promise<AIBotAccount> {
+  return authRequest(`/ai-bots/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteAIBot(id: string): Promise<{ ok: boolean }> {
+  return authRequest(`/ai-bots/${id}`, { method: "DELETE" });
+}
+
 // 通用 GET（走 request：自动带 Bearer + 401 静默续期）。供页面本地 fetch 复用。
 export async function apiGet(path: string): Promise<any> {
   const res = await request(`${getApiBase()}${path}`, undefined, `fetch ${path} failed`);

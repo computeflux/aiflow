@@ -188,6 +188,11 @@ func (d *WriteDeps) runTwoPhase(
 	if err != nil {
 		return nil, nil, err
 	}
+	// [workflow-fork] 渠道原生 bot 账号按账号权限位收窄：can_write=false 的
+	// bot 在 preview/confirm 两个阶段都直接拒绝（board 用户不受影响）。
+	if err := workflow.RequireCanWrite(id); err != nil {
+		return nil, nil, err
+	}
 	if strings.TrimSpace(workflow.JWTFromContext(ctx)) == "" {
 		return nil, nil, fmt.Errorf("workflow api: no user token in request context (identity passthrough not established for this session); ask the user to retry from an authenticated board session")
 	}

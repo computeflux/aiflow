@@ -15,6 +15,7 @@ import { Interventions } from "./pages/Interventions";
 import { Agents } from "./pages/Agents";
 import { Skills } from "./pages/Skills";
 import { Users } from "./pages/Users";
+import { AIBots } from "./pages/AIBots";
 import { Services } from "./pages/Services";
 import { OcrReviews } from "./pages/OcrReviews";
 import { Models } from "./pages/Models";
@@ -41,8 +42,8 @@ function Shell() {
     if (location.pathname === "/ops/login") return <Login />;
     return (
         <div className="flex h-screen text-[#FAFAFA] overflow-hidden" data-ai-sidebar-host>
-            {/* 用户管理入口仅本服务（运维中心）展示；其他 board 不传 showUsers */}
-            <Sidebar items={navItems} showUsers />
+            {/* 用户管理 / Bot 账户入口仅本服务（运维中心）展示；其他 board 不传 */}
+            <Sidebar items={navItems} showUsers showBotAccounts />
             <Routes>
                 <Route path="/" element={<Console />} />
                 <Route path="/services" element={<Services />} />
@@ -56,6 +57,7 @@ function Shell() {
                 <Route path="/ocr-reviews/:taskNo" element={<OcrReviewDetail />} />
                 <Route path="/skills" element={<Skills />} />
                 <Route path="/users" element={<Users />} />
+                <Route path="/ai-bots" element={<AIBots />} />
             </Routes>
             {/* 全局右侧 AI 侧栏（flex 行末尾常驻；登录页等无侧栏页面不经过这里） */}
             <AISidebar />

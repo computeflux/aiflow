@@ -28,10 +28,30 @@ func newTestClient(t *testing.T, handler http.HandlerFunc) *workflow.Client {
 	return c
 }
 
-// authCtx returns a context carrying a user JWT, as the P3 identity
-// passthrough provides in production.
+// authCtx returns a context carrying a board-user identity + JWT, as the P3
+// identity passthrough provides in production (BotAccount=false → view/write
+// permission bits do not apply).
 func authCtx() context.Context {
-	return workflow.ContextWithJWT(context.Background(), "test-jwt")
+	ctx := workflow.WithIdentity(context.Background(), &workflow.Identity{
+		UserID: "board-user",
+		Roles:  []string{"user"},
+		JWT:    "test-jwt",
+	})
+	return workflow.ContextWithJWT(ctx, "test-jwt")
+}
+
+// botCtx returns a context carrying a channel-native bot identity. The
+// can_view / can_write bits mirror the /ops/ai-bots account record.
+func botCtx(canView, canWrite bool) context.Context {
+	ctx := workflow.WithIdentity(context.Background(), &workflow.Identity{
+		UserID:     "bot:telegram:123",
+		Roles:      []string{"user"},
+		JWT:        "bot-jwt",
+		BotAccount: true,
+		CanView:    canView,
+		CanWrite:   canWrite,
+	})
+	return workflow.ContextWithJWT(ctx, "bot-jwt")
 }
 
 func TestAll_ToolNamesAndSchemas(t *testing.T) {
@@ -252,9 +272,34 @@ func TestTools_RequireUserJWT(t *testing.T) {
 	})
 	for _, tool := range readToolsForTest(c) {
 		res := tool.Execute(context.Background(), map[string]any{"action": "list", "id": float64(1), "query": "x"})
-		if !res.IsError || !strings.Contains(res.ForLLM, "no user token") {
-			t.Fatalf("%s: expected missing-token error, got: %q", tool.Name(), res.ForLLM)
+		if !res.IsError || !strings.Contains(res.ForLLM, "workflow identity missing") {
+			t.Fatalf("%s: expected missing-identity error, got: %q", tool.Name(), res.ForLLM)
 		}
+	}
+}
+
+// TestTools_DenyBotWithoutCanView: a channel-native bot whose account has
+// can_view=false must be denied before any HTTP request is issued.
+func TestTools_DenyBotWithoutCanView(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("request issued for bot without can_view: %s %s", r.Method, r.URL.Path)
+	})
+	for _, tool := range readToolsForTest(c) {
+		res := tool.Execute(botCtx(false, false), map[string]any{"action": "list", "id": float64(1), "query": "x"})
+		if !res.IsError || !strings.Contains(res.ForLLM, "can_view=false") {
+			t.Fatalf("%s: expected can_view denial, got: %q", tool.Name(), res.ForLLM)
+		}
+	}
+}
+
+// TestTools_AllowBotWithCanView: can_view=true passes the read gate.
+func TestTools_AllowBotWithCanView(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"boards":[]}`))
+	})
+	res := NewBoardTool(c).Execute(botCtx(true, false), map[string]any{"action": "list"})
+	if res.IsError {
+		t.Fatalf("bot with can_view should pass: %s", res.ForLLM)
 	}
 }
 

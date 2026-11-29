@@ -33,6 +33,7 @@ func Open(cfg *config.Config) (*gorm.DB, error) {
 		&model.TokenBlacklist{},
 		&model.AuditLog{},
 		&model.ErrorLog{},
+		&model.AIBotAccount{},
 	); err != nil {
 		return nil, fmt.Errorf("auto migrate: %w", err)
 	}

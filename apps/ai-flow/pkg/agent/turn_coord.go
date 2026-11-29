@@ -32,6 +32,25 @@ func SetBoardTurnResolver(fn func(ctx context.Context) *BoardTurnInfo) {
 	boardTurnResolver = fn
 }
 
+// BotTurnInfo is the channel-native sender a turn belongs to ([workflow-fork]
+// 渠道原生 bot 身份). The channel + sender come from ts.opts; pkg/agent cannot
+// import pkg/workflow's HTTP resolver setup directly, so cmd installs one via
+// SetBotTurnResolver.
+type BotTurnInfo struct {
+	Channel  string
+	SenderID string
+}
+
+// botTurnResolver resolves a channel-native sender into a workflow identity
+// (telegram / X … → auth /internal/bot-token).
+var botTurnResolver func(ctx context.Context, channel, senderID string) (*workflow.Identity, error)
+
+// SetBotTurnResolver installs the channel-native bot identity resolver
+// (nil clears it).
+func SetBotTurnResolver(fn func(ctx context.Context, channel, senderID string) (*workflow.Identity, error)) {
+	botTurnResolver = fn
+}
+
 // StreamChannelReopener re-arms a stream channel turn's terminal signal so an
 // SSE stream stays open while queued follow-ups run as steering continuations
 // (implemented by the board channel's Turn; installed via
@@ -94,12 +113,46 @@ func (al *AgentLoop) runTurn(ctx context.Context, ts *turnState, pipeline *Pipel
 	// [workflow-fork] P3-1: for board turns, resolve the caller identity
 	// (user id + JWT from the turn) into the turn context so workflow
 	// tools see the logged-in user.
+	identitySet := false
 	if boardTurnResolver != nil {
 		if t := boardTurnResolver(turnCtx); t != nil {
 			turnCtx = workflow.WithIdentity(turnCtx, &workflow.Identity{
 				UserID: t.UserID,
 				JWT:    t.JWT,
 			})
+			identitySet = true
+		}
+	}
+
+	// [workflow-fork] 渠道原生 bot 身份：board 未注入身份时，用渠道发送者
+	// (telegram / X …) 换取 bot 账号身份（含 can_view / can_write）。解析
+	// 失败时把错误带进 context，工具侧返回「账号未登记/已停用」而不是
+	// 含糊的「no user token」。心跳/定时任务等非人类发送者跳过；board 是内部
+	// 虚拟渠道，只走上面的 boardTurnResolver。
+	if !identitySet && botTurnResolver != nil && ts != nil {
+		// processOptions.Channel is not populated by processMessage (it only sets
+		// Dispatch.InboundContext); read the channel from Dispatch and fall back
+		// to the legacy field for callers that do set it.
+		ch := strings.ToLower(strings.TrimSpace(ts.opts.Channel))
+		if ch == "" {
+			ch = strings.ToLower(strings.TrimSpace(ts.opts.Dispatch.Channel()))
+		}
+		sid := strings.TrimSpace(ts.opts.SenderID)
+		if sid == "" {
+			sid = strings.TrimSpace(ts.opts.Dispatch.SenderID())
+		}
+		if ch != "" && sid != "" && ch != "board" && ch != "heartbeat" && ch != "cron" && sid != "heartbeat" && sid != "cron" {
+			id, ierr := botTurnResolver(turnCtx, ch, sid)
+			if ierr != nil {
+				turnCtx = workflow.WithIdentityError(turnCtx, ierr)
+				logger.WarnCF("agent", "bot identity resolve failed", map[string]any{
+					"channel":   ch,
+					"sender_id": sid,
+					"error":     ierr.Error(),
+				})
+			} else if id != nil {
+				turnCtx = workflow.WithIdentity(turnCtx, id)
+			}
 		}
 	}
 

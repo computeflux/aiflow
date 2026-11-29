@@ -23,6 +23,7 @@ type Handler struct {
 	Session *service.Session
 	Users   *service.UserSvc
 	RBAC    *service.RBAC
+	Bots    *service.AIBotAccountSvc
 	Audit   *service.Audit
 }
 
