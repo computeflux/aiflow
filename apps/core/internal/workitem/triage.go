@@ -62,7 +62,7 @@ type errorCluster struct {
 // 扫描未归并的 error_logs → 按 (system, source, 归一化 message) 聚簇 →
 // 去重（同簇已有未完结 Bug 卡 → 累加 frequency，不新建）→
 // AI 分诊（LLM 不可用 → 规则降级分诊）→
-// 建 Bug 看板卡（Backlog 列，status=todo，等人工拖到 In Progress = 交给工作流；
+// 建 Bug 看板卡（Backlog 列，status=todo，等人工拖到 In Progress = 交给AI；
 // hand-off 时复用看板机制建 kind=bug 工作项入统一队列）。
 // 非缺陷簇标记 resolved（人工可复核），不建卡。
 func TriageErrorLogs(ctx context.Context, store *Store, llmClient *llm.Client, cfg TriageConfig) (*TriageResult, error) {
@@ -126,7 +126,7 @@ func TriageErrorLogs(ctx context.Context, store *Store, llmClient *llm.Client, c
 			res.Dismissed++
 			continue
 		}
-		// 建 Bug 看板卡（Backlog 列尾，status=todo；交给工作流由看板 hand-off 机制驱动）
+		// 建 Bug 看板卡（Backlog 列尾，status=todo；交给AI由看板 hand-off 机制驱动）
 		card := buildBugCard(backlogID, c, decision)
 		card.Position = nextCardPosition(ctx, store, backlogID)
 		if err := store.database.WithContext(ctx).Create(card).Error; err != nil {

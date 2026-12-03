@@ -177,7 +177,7 @@ func registerBoardCardLifecycleRoutes(
 		}
 		var item db.WorkItem
 		if err := q.Order("id DESC").First(&item).Error; err != nil {
-			ctx.JSON(http.StatusNotFound, gin.H{"error": "该卡没有关联工作项（尚未交给工作流）"})
+			ctx.JSON(http.StatusNotFound, gin.H{"error": "该卡没有关联工作项（尚未交给AI）"})
 			return
 		}
 		if workitem.IsTerminal(item.Status) {
@@ -382,11 +382,11 @@ func registerBoardCardLifecycleRoutes(
 		}
 		var item db.WorkItem
 		if err := q.Order("id DESC").First(&item).Error; err != nil {
-			ctx.JSON(http.StatusNotFound, gin.H{"error": "该卡没有关联工作项（尚未交给工作流）"})
+			ctx.JSON(http.StatusNotFound, gin.H{"error": "该卡没有关联工作项（尚未交给AI）"})
 			return
 		}
 		if strings.TrimSpace(item.EvolveTaskNo) == "" {
-			ctx.JSON(http.StatusConflict, gin.H{"error": "该卡还没有进化单（尚未开始执行）；交给工作流后再点「跳过审核」"})
+			ctx.JSON(http.StatusConflict, gin.H{"error": "该卡还没有进化单（尚未开始执行）；交给AI后再点「跳过审核」"})
 			return
 		}
 		var task db.EvolveTask

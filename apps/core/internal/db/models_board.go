@@ -54,10 +54,13 @@ type BoardCard struct {
 	// 只按项目识别，不再识别技能；可空：空 = 无目标 → rejected（回 Backlog，不回退 labels）。labels 是纯展示标签。
 	TargetName string `gorm:"size:128" json:"target_name"`
 	// S7 产品情报：任务卡状态（默认 todo）。
-	// ready_for_evolve = 已交给工作流（可被 S1 evolve-driver 领取，目标为已注册启用项目）。
+	// ready_for_evolve = 已交给 AI（可被 S1 evolve-driver 领取，目标为已注册启用项目）。
 	Status     string `gorm:"size:32;default:todo" json:"status"`
 	WorkflowID string `json:"workflow_id"`
 	WorkItemNo string `gorm:"size:32" json:"work_item_no"` // S9 关联统一工作项（可空）；分诊阶段为 "card-<id>"（卡关联，hand-off 后回填工作项号）
+	// Handling 执行方式：ai = 交给 AI 工作流（默认）；manual = 人工处理（不建/不入队工作项）。
+	// 选择人工处理时卡直接落到 Todo/In Progress/Done，由人在看板里推进。
+	Handling string `gorm:"size:16;default:ai" json:"handling"`
 	// DependsOn 显式前置卡 ID（JSON 数组，如 "[137]"）。
 	// 语义：这些卡的改动**合入主分支后**本卡才能开始执行。
 	// 为空时退回 LLM 推断依赖（见 internal/workitem/deps.go）。
