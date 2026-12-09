@@ -188,10 +188,7 @@ func registerBoardCrudRoutes(
 						Where("list_id IN (?)", database.DB.Model(&db.BoardList{}).Select("id").Where("board_id = ?", curList.BoardID)).
 						Find(&boardCards).Error; err == nil {
 						if blockers, reason := workitem.CheckDependenciesWithStore(ctx, workitemStore, deps.llm, boardCards, card); len(blockers) > 0 {
-							actor := authn.UserID(ctx)
-							if strings.TrimSpace(actor) == "" {
-								actor = "board"
-							}
+							actor := authn.ActorOrDefault(ctx, "board")
 							apvStore.Log(ctx, actor, "card_start_blocked", fmt.Sprintf("card-%d", card.ID), map[string]any{
 								"blocked_by": blockers, "reason": reason,
 							})

@@ -159,5 +159,40 @@ func (p *Pipeline) SetupTurn(ctx context.Context, ts *turnState) (*turnExecution
 	exec.activeProvider = activeProvider
 	exec.usedLight = usedLight
 
+	// 窗口级模型覆盖（board 聊天在请求上下文携带 model，见 model_override.go）：
+	// 只认 model_list 目录内的模型（resolveWindowOverride，与前端下拉同一目录）；
+	// 复用 BeforeLLM 钩子改模型的同一条解析+provider 构建链
+	// （applyBeforeLLMModelRewrite：model_list 解析 → 必要时按配置建 provider →
+	// ownedProviders 轮末清理）。覆盖不带 fallback（resolveModelCandidates nil）：
+	// 用户明确选了模型，失败不应静默切到别的模型；目录外/解析失败一律回退
+	// agent 默认（fail-open，不中断会话）并告警留痕。
+	if raw := ModelOverrideFromContext(ctx); raw != "" {
+		override, ok := resolveWindowOverride(cfg, raw)
+		switch {
+		case !ok:
+			logger.WarnCF("agent", "Window model override not in catalog, using agent default",
+				map[string]any{
+					"session_key": ts.sessionKey,
+					"agent_id":    ts.agent.ID,
+					"model":       raw,
+				})
+		default:
+			exec.llmModel = override
+			if err := p.applyBeforeLLMModelRewrite(ts, exec); err != nil {
+				logger.WarnCF("agent", "Model override not resolvable, using agent default",
+					map[string]any{
+						"session_key": ts.sessionKey,
+						"agent_id":    ts.agent.ID,
+						"model":       override,
+						"error":       err.Error(),
+					})
+				exec.llmModel = exec.activeModel // 重写失败：exec 保持默认，不留半截状态
+			} else {
+				// 结果帧/出站元数据的 model_name 用覆盖后的可读名（否则展示的是默认模型）
+				exec.llmModelName = resolvedCandidateModelName(exec.activeCandidates, exec.llmModelName)
+			}
+		}
+	}
+
 	return exec, nil
 }

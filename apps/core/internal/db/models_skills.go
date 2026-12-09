@@ -178,6 +178,61 @@ type EvolveTask struct {
 
 func (EvolveTask) TableName() string { return "evolve_tasks" }
 
+// EvolveTask 状态机取值（与 CutoverStatus* 同理：常量放在表所属层，作为唯一来源）。
+//
+// 进化单状态被四个包读写（cmd/api 看板收口、cmd/evolve-driver 执行链、internal/approval
+// 审批/灰度联动、internal/workitem 回流），此前各处各写字面量——任何一处改名/拼错，
+// 其余三处的守卫与扫描会**静默失效**（查不到行、状态永远对不上），且各自单测发现不了。
+// 一律用这里的常量，禁止再写字面量。
+//
+// 主链只向前：open→coding→reviewing→sandboxing→testing→approving→released；
+// 旁路：failed（执行失败，等人工处置）/ cancelled（外部取消）/ stopped（看板「完成执行」人工停，
+// 不算驳回：卡留 Review）/ rolled_back（灰度回滚）/ expired（审批 24h 过期）。
+const (
+	EvolveTaskOpen       = "open"        // 已建单，等 driver 领取
+	EvolveTaskCoding     = "coding"      // coder 改码中
+	EvolveTaskReviewing  = "reviewing"   // reviewer 行级审核中
+	EvolveTaskSandboxing = "sandboxing"  // 沙箱执行中
+	EvolveTaskTesting    = "testing"     // CI 契约校验中
+	EvolveTaskApproving  = "approving"   // 待人工审批
+	EvolveTaskReleased   = "released"    // 审批通过放行；MergeCommit 非空 = 已合入 main
+	EvolveTaskCancelled  = "cancelled"   // 外部取消（看板终止 / 审批拒绝联动）
+	EvolveTaskStopped    = "stopped"     // 看板「完成执行」人工停（工作项留 in_review 等人工看 diff）
+	EvolveTaskFailed     = "failed"      // 执行失败（卡留 In Progress，等人工选 续跑/完成/终止）
+	EvolveTaskRolledBack = "rolled_back" // 灰度恶化回滚
+	EvolveTaskExpired    = "expired"     // 审批单 24h 过期
+)
+
+// EvolveTaskRunningStatuses 是「任务正在执行」的状态集合（driver 中断恢复 / 超时回收的扫描口径）。
+// 只读，勿修改。
+var EvolveTaskRunningStatuses = []string{
+	EvolveTaskCoding, EvolveTaskReviewing, EvolveTaskSandboxing, EvolveTaskTesting,
+}
+
+// EvolveTaskActiveStatuses 是「任务占着队列」的状态集合（排队 + 执行 + 待审批）：
+// driver 并发占用统计与看板「在跑任务」判定用它，不要各自罗列字面量。只读，勿修改。
+var EvolveTaskActiveStatuses = []string{
+	EvolveTaskOpen, EvolveTaskCoding, EvolveTaskReviewing, EvolveTaskSandboxing, EvolveTaskTesting, EvolveTaskApproving,
+}
+
+// EvolveTaskFinishedStatuses 是「任务已结束、driver 不再推进」的状态集合
+// （evolve-driver taskFinishedExternally 口径：外部把任务置成这些值 = 人工/系统收口，
+// 正在跑的轮次要让位）。注意与「看板手动收口不覆盖」集合不同：failed 也在本集合内。
+// 只读，勿修改。
+var EvolveTaskFinishedStatuses = []string{
+	EvolveTaskReleased, EvolveTaskStopped, EvolveTaskCancelled, EvolveTaskFailed, EvolveTaskRolledBack, EvolveTaskExpired,
+}
+
+// IsEvolveTaskFinished 判断进化单状态是否已结束（driver 不再推进）。
+func IsEvolveTaskFinished(status string) bool {
+	for _, s := range EvolveTaskFinishedStatuses {
+		if s == status {
+			return true
+		}
+	}
+	return false
+}
+
 // ModelProfile 是模型管理（S8）的模型档案（对应表 model_profiles）。
 // active=1 的档案是全局生效模型：应用（PUT /model-config/apply）时应用层
 // 保证单 active；Go 核心服务（api/audit/ops-report/...）启动 + 周期 ticker

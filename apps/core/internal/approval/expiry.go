@@ -33,8 +33,8 @@ func (s *Store) TickExpiry(ctx context.Context) (int, error) {
 		// S9 §7.7：审批过期 → 关联进化单同步 expired（否则 task 永久停在 approving，
 		// 工作项回流 "expired" 分支永不触发 → 工作项卡死 in_review，24h 后同一发现又开重复单）
 		if res := s.db.WithContext(ctx).Model(&db.EvolveTask{}).
-			Where("approval_id = ? AND status = ?", a.ID, "approving").
-			Update("status", "expired"); res.Error != nil {
+			Where("approval_id = ? AND status = ?", a.ID, db.EvolveTaskApproving).
+			Update("status", db.EvolveTaskExpired); res.Error != nil {
 			log.Printf("WARN: expire evolve task for approval %s: %v", a.ApprovalNo, res.Error)
 		} else if res.RowsAffected > 0 {
 			s.Log(ctx, "expiry", "evolve_task_expired", a.ApprovalNo, map[string]any{

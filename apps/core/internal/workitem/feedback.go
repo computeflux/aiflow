@@ -48,7 +48,7 @@ func Feedback(ctx context.Context, store *Store, w ScoreWeights, nt notify.Notif
 			continue // 进化单不存在（未建/被清理）→ 保持现状
 		}
 		switch task.Status {
-		case "released":
+		case db.EvolveTaskReleased:
 			// 沿合法状态机逐级补齐到 shipped：in_progress → in_review → approved → shipped。
 			// 审批常在两个回流周期（5 分钟）之间就完成：任务已 released 而工作项仍停在 in_progress；
 			// 若直接 in_progress → shipped 会被状态机拒绝（非法迁移）→ 每轮回流报错、工作项永久卡住
@@ -81,7 +81,7 @@ func Feedback(ctx context.Context, store *Store, w ScoreWeights, nt notify.Notif
 			backfillCard(ctx, store, &item, StatusShipped) // 关联看板卡 → done（§7.6 看板回流）
 			res.Shipped++
 
-		case "approving":
+		case db.EvolveTaskApproving:
 			// 审批单已通过（灰度中）→ approved；仍待审批 → in_review。
 			// 状态不变时不重复写库/写日志（修复：每轮空迁移 in_review→in_review 刷屏，2026-10-08 实测 19 条）
 			to := StatusInReview
@@ -99,7 +99,7 @@ func Feedback(ctx context.Context, store *Store, w ScoreWeights, nt notify.Notif
 			}
 			res.InProgress++
 
-		case "rolled_back":
+		case db.EvolveTaskRolledBack:
 			if item.Kind == KindBug {
 				// 回滚的 Bug：修复未生效 → 重新入队重修（强制 P0 插队，§7.7）；
 				// 重修次数超限 → rejected（防 修复→上线→回滚 无限循环，根因常在 coder 控制之外；
@@ -120,7 +120,7 @@ func Feedback(ctx context.Context, store *Store, w ScoreWeights, nt notify.Notif
 			}
 			res.Rejected++
 
-		case "cancelled":
+		case db.EvolveTaskCancelled:
 			// 人工已把工作项推到 in_review / approved（看板「完成执行」）→ 不在本轮驳回，
 			// 否则刚推进 Review 的卡会被旧进化单的 cancelled 拉回 Backlog。
 			if item.Status == StatusInReview || item.Status == StatusApproved {
@@ -135,18 +135,18 @@ func Feedback(ctx context.Context, store *Store, w ScoreWeights, nt notify.Notif
 			backfillCard(ctx, store, &item, StatusRejected) // 关联看板卡 → todo（Backlog，可重新 hand-off）
 			res.Rejected++
 
-		case "failed":
+		case db.EvolveTaskFailed:
 			// 2026-11-03：失败**不打回 Backlog** —— 工作项保持 in_progress，
 			// 卡片留在 In Progress，由人工在看板选「忽略审核 / 续接执行 / 终止」。
 			// （失败原因写在 evolve_tasks.fail_reason，卡面直接展示）
 			res.InProgress++
 
-		case "stopped":
+		case db.EvolveTaskStopped:
 			// 看板「完成执行」：任务已人工停下，工作项由接口推成 in_review。
 			// 这里不能再改工作项状态（否则会把刚推上去的 in_review 拉回去）。
 			res.InProgress++
 
-		case "expired":
+		case db.EvolveTaskExpired:
 			if err := store.UpdateStatus(ctx, item.No, StatusExpired); err != nil {
 				res.Errors = append(res.Errors, fmt.Sprintf("feedback %s: %v", item.No, err))
 				continue

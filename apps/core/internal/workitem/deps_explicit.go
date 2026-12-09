@@ -119,7 +119,7 @@ func MergedCardSet(ctx context.Context, store *Store, cards []db.BoardCard) map[
 		var tasks []db.EvolveTask
 		if err := store.database.WithContext(ctx).Where("task_no IN ?", taskNos).Find(&tasks).Error; err == nil {
 			for _, t := range tasks {
-				mergedTask[t.TaskNo] = t.Status == "released" && strings.TrimSpace(t.MergeCommit) != ""
+				mergedTask[t.TaskNo] = t.Status == db.EvolveTaskReleased && strings.TrimSpace(t.MergeCommit) != ""
 			}
 		}
 	}

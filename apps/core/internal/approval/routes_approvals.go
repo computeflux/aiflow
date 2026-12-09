@@ -141,8 +141,8 @@ func (s *Store) Decide(ctx context.Context, id int, decision, approver, reason s
 		s.Log(ctx, approver, "approval_rejected", a.ApprovalNo, gin.H{"kind": a.Kind, "subject": a.Subject, "reason": reason})
 		// S9 §7.7：驳回 → 关联进化单同步 cancelled（防 task 卡在 approving 导致工作项卡死 / 去重阻塞）
 		if res := s.db.WithContext(ctx).Model(&db.EvolveTask{}).
-			Where("approval_id = ? AND status = ?", a.ID, "approving").
-			Update("status", "cancelled"); res.Error != nil {
+			Where("approval_id = ? AND status = ?", a.ID, db.EvolveTaskApproving).
+			Update("status", db.EvolveTaskCancelled); res.Error != nil {
 			log.Printf("WARN: cancel evolve task for approval %s: %v", a.ApprovalNo, res.Error)
 		} else if res.RowsAffected > 0 {
 			s.Log(ctx, approver, "evolve_task_cancelled", a.ApprovalNo, gin.H{"kind": a.Kind, "subject": a.Subject, "reason": reason})

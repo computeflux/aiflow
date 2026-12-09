@@ -304,6 +304,16 @@ func UserID(c *gin.Context) string {
 	return s
 }
 
+// ActorOrDefault 取操作人用于审计/留痕：未鉴权（内部调用/无 JWT sub）时返回 def
+// （如看板路由的 "board"）。各处一致走这里，避免兜底口径散落。
+// 注：非空时返回**原值**（不 trim），与收口前的内联写法逐字等价。
+func ActorOrDefault(c *gin.Context, def string) string {
+	if v := UserID(c); strings.TrimSpace(v) != "" {
+		return v
+	}
+	return def
+}
+
 // Roles 从 context 取角色（未鉴权时为空）。
 func Roles(c *gin.Context) []string {
 	v, _ := c.Get(rolesCtxKey)

@@ -50,7 +50,7 @@ func (d *driver) mergeToMain() {
 		return // 暂停中：等下一个 5 分钟检查周期
 	}
 	var tasks []db.EvolveTask
-	if err := d.db.Where("status = ? AND (merge_commit IS NULL OR merge_commit = '') AND (pr_error IS NULL OR pr_error = '')", "released").Order("id").Find(&tasks).Error; err != nil {
+	if err := d.db.Where("status = ? AND (merge_commit IS NULL OR merge_commit = '') AND (pr_error IS NULL OR pr_error = '')", db.EvolveTaskReleased).Order("id").Find(&tasks).Error; err != nil {
 		log.Printf("WARN: scan tasks for merge: %v", err)
 		return
 	}

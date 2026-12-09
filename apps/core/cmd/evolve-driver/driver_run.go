@@ -72,7 +72,7 @@ func (d *driver) runTask(task *db.EvolveTask) {
 			return
 		}
 	}
-	d.setStatus(task, "coding")
+	d.setStatus(task, db.EvolveTaskCoding)
 	// 看板侧对齐（幂等）：任务可能被手动/脚本重新 open（打回重跑），而关联工作项已终结（rejected）
 	// → 看板看不到在跑的任务，且此时用户再 hand-off 会重复建任务。
 	d.syncWorkItemOnRun(task)

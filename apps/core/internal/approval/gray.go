@@ -223,8 +223,8 @@ func (s *Store) advanceGray(ctx context.Context, skill *db.Skill, v *db.SkillVer
 		// 进化单收尾：released
 		if v.ApprovalID != nil {
 			res := s.db.WithContext(ctx).Model(&db.EvolveTask{}).
-				Where("approval_id = ? AND status <> ?", *v.ApprovalID, "released").
-				Update("status", "released")
+				Where("approval_id = ? AND status <> ?", *v.ApprovalID, db.EvolveTaskReleased).
+				Update("status", db.EvolveTaskReleased)
 			if res.Error != nil {
 				return res.Error
 			}
@@ -274,7 +274,7 @@ func (s *Store) rollbackGray(ctx context.Context, skill *db.Skill, v *db.SkillVe
 	if v.ApprovalID != nil {
 		res := s.db.WithContext(ctx).Model(&db.EvolveTask{}).
 			Where("approval_id = ?", *v.ApprovalID).
-			Update("status", "rolled_back")
+			Update("status", db.EvolveTaskRolledBack)
 		if res.Error != nil {
 			return res.Error
 		}
