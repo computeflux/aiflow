@@ -1235,7 +1235,7 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
                                     >
                                         <div className="flex items-start justify-between gap-1">
                                             <p className="text-xs text-(--text-primary) leading-relaxed flex-1">
-                                                {card.title}
+                                                <span className="text-(--text-muted) font-mono">#{card.id}</span> {card.title}
                                             </p>
                                             <div className="flex gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
                                                 {(!card.work_item_no || card.work_item_no.startsWith("card-")) && ["Backlog", "Todo"].includes(list.name) && (
