@@ -23,6 +23,11 @@
 
 FROM golang:1.26 AS builder
 WORKDIR /src
+# 构建期模块下载走国内镜像（与宿主 go env GOPROXY 同口径）：proxy.golang.org 从本机
+# 容器网络批量拉取会 stalled（2026-12-10 实测：go mod download 19 分钟零进展；
+# goproxy.cn 同内容 8 秒）。需覆盖时 --build-arg GOPROXY=...
+ARG GOPROXY=https://goproxy.cn,direct
+ENV GOPROXY=${GOPROXY}
 ARG target
 COPY go.mod go.sum ./
 RUN go mod download
