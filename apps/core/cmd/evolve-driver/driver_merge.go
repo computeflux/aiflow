@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wetee/ai-workflow/internal/agentcli"
 	"github.com/wetee/ai-workflow/internal/db"
 )
 
@@ -331,6 +332,9 @@ func (d *driver) commitWorktree(workdir string, t *db.EvolveTask) error {
 	if out, err := runGit(workdir, "add", "-A"); err != nil {
 		return fmt.Errorf("git add: %v: %s", err, tail(out, 200))
 	}
+	// add -A 会把含 .git 的嵌套子仓库目录记成 gitlink（mode 160000）进索引：
+	// 提交前剔除（外部子仓库是独立仓库，各自 commit + 快进，不进主仓库 tree）。
+	d.dropNestedRepoGitlinks(workdir, t)
 	if out, err := runGit(workdir,
 		"-c", "user.name=evolve-driver",
 		"-c", "user.email=evolve-driver@computeflux.local",
@@ -340,6 +344,41 @@ func (d *driver) commitWorktree(workdir string, t *db.EvolveTask) error {
 		}
 	}
 	return nil
+}
+
+// dropNestedRepoGitlinks 把 add -A 误记成 submodule 的嵌套子仓库 gitlink 从索引剔除。
+//
+// 背景：apps/<name> 外部子仓库是独立 git 仓库（各自 commit + 快进，见 mergeTaskBranch），
+// 但主仓库 .gitignore 不挡它们 → `git add -A` 把含 .git 的目录记成 gitlink（mode 160000）
+// 提交进主仓库 tree。两个 evolve 分支各带各的 SHA → 合入 main 时同路径 gitlink 冲突，
+// mergeToMain 每分钟重试全失败、队列被 queue_blocked_unmerged 卡死
+// （2026-12-10 卡 29 实测：apps/tee-node）。
+//
+// 只剔除「HEAD 未跟踪、本次 add 新记的」gitlink：HEAD 里已存在的 gitlink（历史污染）
+// 保持原样——在分支上删它会把冲突从「加 vs 加」变成「删 vs 加」，同样卡合并；
+// 清污染走单独的人工提交（aa5f1e3 同款），不在自动链里做。
+func (d *driver) dropNestedRepoGitlinks(workdir string, t *db.EvolveTask) {
+	for _, rel := range agentcli.SubRepoDirs(workdir) {
+		// HEAD 已跟踪 → 历史污染，不动（另行人工清理）
+		if out, err := runGit(workdir, "ls-tree", "HEAD", "--", rel); err != nil || strings.TrimSpace(out) != "" {
+			continue
+		}
+		// 索引里有本次 add 记的 gitlink → 剔除
+		if out, err := runGit(workdir, "ls-files", "--stage", "--", rel); err != nil || strings.TrimSpace(out) == "" {
+			continue
+		}
+		// -f 必需：gitlink 只 staged 不在 HEAD 时 git rm --cached 会报「staged content
+		// different from both the file and the HEAD」拒删（2026-12-10 实测）；
+		// --cached 保证只动索引、不碰工作区里的嵌套仓库。
+		if out, err := runGit(workdir, "rm", "--cached", "-r", "-q", "-f", "--", rel); err != nil {
+			log.Printf("WARN: 剔除嵌套仓库 gitlink 失败（%s/%s）: %v: %s", workdir, rel, err, out)
+			continue
+		}
+		log.Printf("evolve %s: 剔除 add -A 误记的嵌套仓库 gitlink：%s（外部子仓库不进主仓库 tree）", t.TaskNo, rel)
+		if d.store != nil {
+			_ = d.store.Log(d.ctx(), "evolve-driver", "gitlink_dropped", t.TaskNo, map[string]any{"path": rel})
+		}
+	}
 }
 
 // syncBranchWithBase 落地/推送前先「pull base」：把 base 合入 workdir 所在的分支。

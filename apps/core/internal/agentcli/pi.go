@@ -298,7 +298,7 @@ func (p *protoIO) alignTools(ctx context.Context, client *piWeb, sessionID, tool
 func (p *protoIO) createNewSession(ctx context.Context, client *piWeb, env PiEnv, input FixInput, prompt string) (string, error) {
 	toolPreset := LoadCoderToolPreset(p.stderr)
 	p.logf("creating pi-web session (cwd=%s, preset=%s, tools=%v)",
-		env.hostCwd(input.Workdir), toolPreset, ExpandToolPreset(toolPreset))
+		env.hostCwd(input.Workdir), toolPreset, coderSessionToolNames(toolPreset))
 	sessionID, err := client.createSession(ctx, env.hostCwd(input.Workdir), prompt, env.Provider, env.Model, toolPreset)
 	if err != nil {
 		// 错误文本已含上下文（如 "pi-web API returned error: {...}" / 网络错误）

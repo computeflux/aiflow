@@ -137,8 +137,9 @@ func TestSubmitFollowUpDedup(t *testing.T) {
 }
 
 // TestSubmitFollowUpProcessing agent busy（set_tools 返回 already processing）且重试耗尽 →
-// 工具集无法对齐，fail-fast 失败返回（driver 重跑/降级新建）：不继续 followUp（带坏工具集白烧一轮）、
-// 不新建（新建会丢上下文，且同一任务出现两个 pi-web 会话）。
+// **不阻断本轮续接**（2026-12-10 口径修订）：照常发 followUp（消息排队），工具集由下一轮
+// set_tools 再对齐——比 driver cancel 整轮、上一轮 coder 产出白费更划算。
+// 断言：无错误、沿用原会话、请求 = set_tools ×1 + followUp ×1（不新建会话）。
 func TestSubmitFollowUpProcessing(t *testing.T) {
 	oldFollowUp, oldSetTools, oldDelay := piFollowUpRetries, piSetToolsRetries, piSetToolsRetryDelay
 	piFollowUpRetries, piSetToolsRetries, piSetToolsRetryDelay = 0, 0, 0
@@ -154,12 +155,15 @@ func TestSubmitFollowUpProcessing(t *testing.T) {
 	p := &protoIO{stdout: &strings.Builder{}, stderr: &strings.Builder{}}
 
 	got, err := p.submit(context.Background(), client, env, FixInput{Op: "fix", Task: "t", SessionID: "S-busy", Feedback: "继续"})
-	if err == nil || !strings.Contains(err.Error(), "align tools") {
-		t.Fatalf("set_tools 对齐失败应 fail-fast（align tools），得到 got=%q err=%v", got, err)
+	if err != nil {
+		t.Fatalf("报忙不应阻断续接，得到 %v", err)
 	}
-	if len(*reqs) != 1 || !strings.HasPrefix((*reqs)[0], "POST /api/agent/S-busy ") ||
-		!strings.Contains((*reqs)[0], "set_tools") {
-		t.Fatalf("应只有 set_tools 一次请求（不 followUp、不新建）: %v", *reqs)
+	if got != "S-busy" {
+		t.Fatalf("应沿用原会话，得到 %q", got)
+	}
+	if len(*reqs) != 2 || !strings.HasPrefix((*reqs)[0], "POST /api/agent/S-busy ") ||
+		!strings.Contains((*reqs)[0], "set_tools") || !strings.Contains((*reqs)[1], "streamingBehavior") {
+		t.Fatalf("应只有 set_tools ×1 + followUp ×1（不新建）: %v", *reqs)
 	}
 }
 
@@ -199,30 +203,36 @@ func TestSubmitSetToolsRetryBusy(t *testing.T) {
 	}
 }
 
-// TestSubmitSetToolsRetryExhausted 一直报忙 → 重试耗尽后才 fail-fast（且请求数 = 1 + 重试次数）。
+// TestSubmitSetToolsRetryExhausted 一直报忙 → 重试 piSetToolsRetries 次后**不阻断**：
+// 照常发 followUp（消息排队），沿用原会话（请求数 = 1+重试 次 set_tools + 1 次 followUp）。
 func TestSubmitSetToolsRetryExhausted(t *testing.T) {
-	oldRetries, oldDelay := piSetToolsRetries, piSetToolsRetryDelay
-	piSetToolsRetries, piSetToolsRetryDelay = 3, 0
-	t.Cleanup(func() { piSetToolsRetries, piSetToolsRetryDelay = oldRetries, oldDelay })
+	oldFollowUp, oldRetries, oldDelay := piFollowUpRetries, piSetToolsRetries, piSetToolsRetryDelay
+	// piFollowUpRetries 也置 0：否则 followUp 的 already-processing 会退避 20×15s（测试白等 5 分钟）
+	piFollowUpRetries, piSetToolsRetries, piSetToolsRetryDelay = 0, 3, 0
+	t.Cleanup(func() { piFollowUpRetries, piSetToolsRetries, piSetToolsRetryDelay = oldFollowUp, oldRetries, oldDelay })
 
 	client, reqs := newTestPiWeb(t, func(w http.ResponseWriter, _ *http.Request, _ string) {
 		w.WriteHeader(http.StatusConflict)
-		_, _ = w.Write([]byte(`{"success":false,"error":"Cannot change tools while the session is running"}`))
+		_, _ = w.Write([]byte(`{"success":false,"error":"agent already processing"}`))
 	})
 	env := PiEnv{SessionDir: t.TempDir(), Provider: "local", Model: "m"}
 	p := &protoIO{stdout: &strings.Builder{}, stderr: &strings.Builder{}}
 
-	_, err := p.submit(context.Background(), client, env, FixInput{Op: "fix", Task: "t", SessionID: "S-busy", Feedback: "继续"})
-	if err == nil || !strings.Contains(err.Error(), "align tools") {
-		t.Fatalf("重试耗尽应 fail-fast，得到 %v", err)
+	got, err := p.submit(context.Background(), client, env, FixInput{Op: "fix", Task: "t", SessionID: "S-busy", Feedback: "继续"})
+	if err != nil {
+		t.Fatalf("重试耗尽也不应阻断续接，得到 %v", err)
 	}
-	if len(*reqs) != 4 {
-		t.Fatalf("应发出 1+3 次 set_tools，得到 %d: %v", len(*reqs), *reqs)
+	if got != "S-busy" {
+		t.Fatalf("应沿用原会话，得到 %q", got)
+	}
+	if len(*reqs) != 5 {
+		t.Fatalf("应发出 1+3 次 set_tools + 1 次 followUp，得到 %d: %v", len(*reqs), *reqs)
 	}
 }
 
-// TestSubmitFollowUpFallback session 在 pi-web 不存在（driver 预生成 id）→ set_tools 404
-// 即回退新建（完整提示词），不再浪费 followUp 一轮。
+// TestSubmitFollowUpFallback session 在 pi-web 不存在（driver 预生成 id）→ set_tools 404 后
+// 先经 followUp 探测（回退路径唯一，避免同一任务出现两个会话），followUp 仍报 Session not
+// found 才回退新建（完整提示词）。
 func TestSubmitFollowUpFallback(t *testing.T) {
 	client, reqs := newTestPiWeb(t, func(w http.ResponseWriter, r *http.Request, _ string) {
 		if r.URL.Path == "/api/agent/new" {
@@ -244,13 +254,14 @@ func TestSubmitFollowUpFallback(t *testing.T) {
 	if got != "S-fallback" {
 		t.Fatalf("应回退新建会话，得到 %q", got)
 	}
-	if len(*reqs) != 2 ||
-		!strings.Contains((*reqs)[0], "/api/agent/S-stale") ||
-		!strings.Contains((*reqs)[1], "/api/agent/new") {
-		t.Fatalf("请求序列错误（应为 set_tools 404 → 立即新建）: %v", *reqs)
+	if len(*reqs) != 3 ||
+		!strings.Contains((*reqs)[0], "/api/agent/S-stale") || !strings.Contains((*reqs)[0], "set_tools") ||
+		!strings.Contains((*reqs)[1], "/api/agent/S-stale") || !strings.Contains((*reqs)[1], "streamingBehavior") ||
+		!strings.Contains((*reqs)[2], "/api/agent/new") {
+		t.Fatalf("请求序列错误（应为 set_tools 404 → followUp 探测 → 新建）: %v", *reqs)
 	}
-	if !strings.Contains((*reqs)[1], "正在修复一个生产 bug") || !strings.Contains((*reqs)[1], "实现功能") {
-		t.Fatalf("回退新建应发完整提示词: %v", (*reqs)[1])
+	if !strings.Contains((*reqs)[2], "正在修复一个生产 bug") || !strings.Contains((*reqs)[2], "实现功能") {
+		t.Fatalf("回退新建应发完整提示词: %v", (*reqs)[2])
 	}
 }
 

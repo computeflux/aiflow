@@ -436,3 +436,70 @@ func TestArchiveUncommitted(t *testing.T) {
 		t.Fatalf("patch 不应落在 worktree 内: %v", err)
 	}
 }
+
+// TestDropNestedRepoGitlinks 锁定「add -A 误记的嵌套子仓库 gitlink 提交前剔除」：
+//   - HEAD 未跟踪、本次 add 新记的 gitlink（160000）→ 从索引剔除，不误伤普通跟踪文件、不动工作区；
+//   - HEAD 已跟踪的 gitlink（历史污染，如卡 27 合入 main 后）→ 保持原样（分支上删它会变成
+//     「删 vs 加」冲突，同样卡合并；清污染走单独人工提交）。
+func TestDropNestedRepoGitlinks(t *testing.T) {
+	// 用例 1：HEAD 未跟踪 → 剔除
+	root := t.TempDir()
+	gitIn(t, root, "init", "-q")
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, root, "add", "a.txt") // 只加 a.txt：commitFile 的 add -A 会把嵌套仓库一起记进 HEAD
+	gitIn(t, root, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init")
+	inner := filepath.Join(root, "apps", "inner")
+	if err := os.MkdirAll(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, inner, "init", "-q")
+	commitFile(t, inner, "x.txt", "x\n", "init")
+
+	if out, err := runGit(root, "add", "-A"); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	if head, _ := runGit(root, "ls-tree", "HEAD", "--", "apps/inner"); strings.TrimSpace(head) != "" {
+		t.Fatalf("前置条件失败：HEAD 不应跟踪嵌套仓库，得到 %q", head)
+	}
+	if stage, _ := runGit(root, "ls-files", "--stage", "--", "apps/inner"); !strings.Contains(stage, "160000") {
+		t.Fatalf("前置条件失败：add -A 应把嵌套仓库记成 gitlink，得到 %q", stage)
+	}
+
+	d := &driver{} // store=nil：无审计面时剔除仍要生效
+	d.dropNestedRepoGitlinks(root, &db.EvolveTask{TaskNo: "T-1"})
+
+	if stage2, _ := runGit(root, "ls-files", "--stage", "--", "apps/inner"); strings.TrimSpace(stage2) != "" {
+		t.Fatalf("gitlink 应被剔除，得到 %q", stage2)
+	}
+	if tracked, _ := runGit(root, "ls-files", "--", "a.txt"); strings.TrimSpace(tracked) == "" {
+		t.Fatalf("普通跟踪文件不应被误删")
+	}
+	if _, err := os.Stat(filepath.Join(inner, "x.txt")); err != nil {
+		t.Fatalf("--cached 不应动工作区: %v", err)
+	}
+
+	// 用例 2：HEAD 已跟踪（历史污染）→ 保持原样
+	polluted := t.TempDir()
+	gitIn(t, polluted, "init", "-q")
+	pInner := filepath.Join(polluted, "apps", "inner")
+	if err := os.MkdirAll(pInner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, pInner, "init", "-q")
+	commitFile(t, pInner, "x.txt", "x\n", "init")
+	if out, err := runGit(polluted, "add", "-A"); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	if out, err := runGit(polluted, "-c", "user.name=test", "-c", "user.email=test@example.com",
+		"commit", "-q", "-m", "polluted"); err != nil {
+		t.Fatalf("commit: %v: %s", err, out)
+	}
+	before, _ := runGit(polluted, "ls-files", "--stage", "--", "apps/inner")
+	d.dropNestedRepoGitlinks(polluted, &db.EvolveTask{TaskNo: "T-2"})
+	after, _ := runGit(polluted, "ls-files", "--stage", "--", "apps/inner")
+	if before != after {
+		t.Fatalf("HEAD 已跟踪的 gitlink 不应被改动: before=%q after=%q", before, after)
+	}
+}
