@@ -339,7 +339,13 @@ func (d *driver) commitWorktree(workdir string, t *db.EvolveTask) error {
 		"-c", "user.name=evolve-driver",
 		"-c", "user.email=evolve-driver@computeflux.local",
 		"commit", "-m", mergeCommitMsg(t)); err != nil {
-		if !strings.Contains(out, "nothing to commit") && !strings.Contains(out, "no changes added") {
+		// 容忍空提交：git 的实际文案有两种——「nothing to commit」与
+		// 「nothing added to commit but untracked files present」（只 add 了被忽略/剔除的
+		// 路径时后者）。少认一种就会把「本任务无主仓库改动」误判成合并失败
+		// （2026-12-10 实测：gitlink 剔除后 commit 无事可做 → merge_failed）。
+		if !strings.Contains(out, "nothing to commit") &&
+			!strings.Contains(out, "nothing added to commit") &&
+			!strings.Contains(out, "no changes added") {
 			return fmt.Errorf("git commit: %v: %s", err, tail(out, 200))
 		}
 	}

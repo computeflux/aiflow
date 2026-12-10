@@ -437,6 +437,33 @@ func TestArchiveUncommitted(t *testing.T) {
 	}
 }
 
+// TestCommitWorktreeDropsGitlinkAndToleratesEmpty 锁定生产场景（2026-12-10 卡 29 实测）：
+// worktree 里只有嵌套子仓库（add -A 记成 gitlink）而无真实主仓库改动时，
+// commitWorktree 应：剔除 gitlink → 容忍空提交（git 文案是「nothing added to commit
+// but untracked files present」，少认一种就会把「本任务无主仓库改动」误判成 merge_failed）。
+func TestCommitWorktreeDropsGitlinkAndToleratesEmpty(t *testing.T) {
+	root := t.TempDir()
+	gitIn(t, root, "init", "-q")
+	commitFile(t, root, "a.txt", "a\n", "init")
+	inner := filepath.Join(root, "apps", "inner")
+	if err := os.MkdirAll(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, inner, "init", "-q")
+	commitFile(t, inner, "x.txt", "x\n", "init")
+
+	d := &driver{}
+	if err := d.commitWorktree(root, &db.EvolveTask{TaskNo: "T-1"}); err != nil {
+		t.Fatalf("gitlink 剔除后空提交应被容忍: %v", err)
+	}
+	if stage, _ := runGit(root, "ls-files", "--stage", "--", "apps/inner"); strings.TrimSpace(stage) != "" {
+		t.Fatalf("gitlink 不应进索引: %q", stage)
+	}
+	if n, _ := runGit(root, "rev-list", "--count", "HEAD"); strings.TrimSpace(n) != "1" {
+		t.Fatalf("空提交不应产生新 commit，得到 %q", n)
+	}
+}
+
 // TestDropNestedRepoGitlinks 锁定「add -A 误记的嵌套子仓库 gitlink 提交前剔除」：
 //   - HEAD 未跟踪、本次 add 新记的 gitlink（160000）→ 从索引剔除，不误伤普通跟踪文件、不动工作区；
 //   - HEAD 已跟踪的 gitlink（历史污染，如卡 27 合入 main 后）→ 保持原样（分支上删它会变成
