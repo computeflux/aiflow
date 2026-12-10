@@ -40,19 +40,6 @@ apps/core/agents/pi/auth.json
 apps/core/agents/pi/*.jsonl
 apps/core/agents/pi/sessions/
 
-# 外部可选子项目（各自是独立 git 仓库，不纳主仓库；见 AGENTS.md apps/ 约定）
-# 内部模块（core/core-ui/auth/mailer/ai-bot/pycraper/pyreplay/metrics）由主仓库追踪
-apps/actives/
-apps/c2c/
-apps/contract-deploy/
-apps/dapp/
-apps/game/
-apps/minishop/
-apps/pi-web/
-apps/social/
-apps/tee-node/
-apps/tee-node-monitor/
-apps/web3auth/
 
 # S1 进化链运行时产物（evolve worktree / audit 报告）
 # ⚠️ 前导 / = 只匹配仓库根下的顶层 cache/（S1 evolve worktree / audit 报告都在这里）。

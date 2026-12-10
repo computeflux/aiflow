@@ -214,7 +214,7 @@ func createEvolveTask(ctx context.Context, store *Store, item *db.WorkItem) (str
 		Source:     "work_item",
 		Evidence:   mustJSON(evidence),
 		TargetName: targetName,
-		Status:     "open",
+		Status:     db.EvolveTaskOpen,
 	}
 	// 继承上一个 task 的 session_id（打回重跑时续接 pi-web 会话，不重复发送任务描述）
 	if item.EvolveTaskNo != "" {

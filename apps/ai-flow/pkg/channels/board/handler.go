@@ -85,6 +85,10 @@ type chatRequest struct {
 	Session string `json:"session"`
 	UserID  string `json:"user_id"`
 	Content string `json:"content"`
+	// Model 是窗口级模型覆盖（可选，空 = agent 默认模型）：前端输入框旁的模型下拉
+	// 随每次请求携带（sessionStorage 按窗口隔离）。未知模型名在 SetupTurn 解析失败时
+	// 回退默认（fail-open + 告警日志），不中断会话。
+	Model string `json:"model"`
 }
 
 // ServeHTTP implements the POST /chat SSE endpoint.
@@ -107,6 +111,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Session = strings.TrimSpace(req.Session)
 	req.UserID = strings.TrimSpace(req.UserID)
 	req.Content = strings.TrimSpace(req.Content)
+	req.Model = strings.TrimSpace(req.Model)
 	if req.BoardID <= 0 || req.Session == "" || req.UserID == "" || req.Content == "" {
 		writeHTTPError(w, http.StatusBadRequest, "board_id, session, user_id and content are required")
 		return
@@ -153,8 +158,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// outbound publish and tool execution for this request resolves back to
 	// this turn (see pkg/agent pipeline). The IdentityHook also reads the
 	// relay identity from the hook ctx.
+	// 窗口级模型覆盖随同一上下文注入（agent.WithModelOverride → SetupTurn 优先解析）。
 	pubCtx, pubCancel := context.WithTimeout(
-		ContextWithTurn(ctx, turnCtx),
+		agent.WithModelOverride(ContextWithTurn(ctx, turnCtx), req.Model),
 		h.inboundTimeout,
 	)
 	pubErr := h.bus.PublishInbound(pubCtx, NewInbound(req.BoardID, req.Session, req.UserID, req.Content))

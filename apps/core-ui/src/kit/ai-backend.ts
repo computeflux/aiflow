@@ -14,3 +14,11 @@ export const AI_FLOW_CHAT_ENDPOINT = "/api/ai-flow/chat";
 export function streamEndpoint(): string {
     return `${window.location.origin}${AI_FLOW_CHAT_ENDPOINT}`;
 }
+
+// AI_FLOW_MODELS_ENDPOINT：ai-flow 模型目录（GET，脱敏：不含密钥）。
+// 输入框旁的窗口级模型下拉用它拉可选项（enabled 过滤由前端做）。
+export const AI_FLOW_MODELS_ENDPOINT = "/api/ai-flow/models";
+
+export function modelsEndpoint(): string {
+    return `${window.location.origin}${AI_FLOW_MODELS_ENDPOINT}`;
+}

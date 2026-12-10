@@ -112,9 +112,9 @@ func resumeCard(ctx context.Context, store *Store, c *db.BoardCard, evolveDir, r
 		return nil, fmt.Errorf("进化单 %s 不存在，无法续接（请用「重新执行」）", item.EvolveTaskNo)
 	}
 	switch task.Status {
-	case "released":
+	case db.EvolveTaskReleased:
 		return nil, fmt.Errorf("该任务已审批发布（released，merge=%s），无需续接", task.MergeCommit)
-	case "coding", "reviewing", "sandboxing", "testing", "approving":
+	case db.EvolveTaskCoding, db.EvolveTaskReviewing, db.EvolveTaskSandboxing, db.EvolveTaskTesting, db.EvolveTaskApproving:
 		return nil, fmt.Errorf("该任务正在执行中（%s），无需续接；如需从头再来请用「重新执行」", task.Status)
 	}
 	// 工作目录可用性：目录在 → 直接复用；目录不在但 evolve/<task_no> 分支还在 →
@@ -125,10 +125,10 @@ func resumeCard(ctx context.Context, store *Store, c *db.BoardCard, evolveDir, r
 		return nil, rerr
 	}
 	// 置 open 续接（driver 下一轮拾取；worktree 复用 + session 续接 + 已积累 diff 保留）
-	if task.Status != "open" {
+	if task.Status != db.EvolveTaskOpen {
 		if err := store.database.WithContext(ctx).Model(&db.EvolveTask{}).
 			Where("task_no = ?", task.TaskNo).
-			Updates(map[string]any{"status": "open", "pr_error": ""}).Error; err != nil {
+			Updates(map[string]any{"status": db.EvolveTaskOpen, "pr_error": ""}).Error; err != nil {
 			return nil, err
 		}
 	}
@@ -174,7 +174,7 @@ func resumeCard(ctx context.Context, store *Store, c *db.BoardCard, evolveDir, r
 		}
 	}
 	return &RerunResult{
-		Mode: RerunModeResume, WorkItemNo: item.No, EvolveTaskNo: task.TaskNo, TaskStatus: "open",
+		Mode: RerunModeResume, WorkItemNo: item.No, EvolveTaskNo: task.TaskNo, TaskStatus: db.EvolveTaskOpen,
 		Note: note,
 	}, nil
 }

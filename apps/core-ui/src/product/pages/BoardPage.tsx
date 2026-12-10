@@ -56,6 +56,17 @@ const PIPELINE_BADGE: Record<string, { label: string; cls: string }> = {
     done: { label: "已完成", cls: "bg-green-500/20 text-green-300" },
 };
 
+// 卡片执行方式：ai = 交给 AI 工作流（默认）；manual = 人工处理（不建/不入队工作项）。
+// 已关联真实工作项（非分诊 "card-<id>" 卡关联）的卡不能直接转人工，先「收回候选」。
+type MoveOption = { title: string; desc: string; confirm: string; run: () => Promise<void> | void };
+type MoveAction = MoveOption & { manual?: MoveOption };
+function isManualCard(card: BoardCard): boolean {
+    return card.handling === "manual";
+}
+function hasRealWorkItem(card: BoardCard): boolean {
+    return !!card.work_item_no && !card.work_item_no.startsWith("card-");
+}
+
 // S9 执行记录（卡片弹窗）：把 audit_logs 阶段事件渲染为可读时间线（成功失败都可直观查看）
 const EXEC_EVENT_LABELS: Record<string, string> = {
     work_item_feedback: "状态迁移",
@@ -402,7 +413,7 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
         }
     }, [selected, loadBoard]);
 
-    // S9 看板为核心：拖到 **Todo** = 交给工作流（建/重开工作项入队，等调度器领取）；
+    // S9 看板为核心：拖到 **Todo** = 交给 AI（建/重开工作项入队，等调度器领取）；
     // 拖到 **In Progress** = 立即执行（入队 + 立即领取）。
     const handleHandOff = useCallback(async (card: BoardCard, targetListName = "Todo") => {
         const dest = selected?.lists?.find((l) => l.name === targetListName);
@@ -412,7 +423,7 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
             // 拖到 In Progress = 立即执行：后端会调 LLM 检查前置依赖（未完成 → 409 阻止），给足超时
             await updateCard(
                 card.id,
-                { list_id: dest.id, position: maxPos + 1 },
+                { list_id: dest.id, position: maxPos + 1, handling: "ai" },
                 targetListName === "In Progress" ? 120_000 : 10_000,
             );
             await loadBoard(selected.id);
@@ -559,7 +570,7 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
     };
 
     // S9 看板拖拽 = 触发操作框（不再"拖一下就改状态"）：拖到某列 → 弹该阶段迁移的**特定操作框**，
-    // 用户完成操作（交给工作流/审批/驳回/验收/收回）后卡才真正移动；同列拖动 / 无对应操作 → 不弹。
+    // 用户完成操作（交给 AI/审批/驳回/验收/收回）后卡才真正移动；同列拖动 / 无对应操作 → 不弹。
     const [dragCard, setDragCard] = useState<{ card: BoardCard; fromList: string } | null>(null);
     const [moveDialog, setMoveDialog] = useState<{ card: BoardCard; fromList: string; toList: string } | null>(null);
     const [moveActing, setMoveActing] = useState(false);
@@ -602,6 +613,23 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
         const maxPos = Math.max(0, ...(dest.cards || []).map((c) => c.position));
         try {
             await updateCard(card.id, { list_id: dest.id, position: maxPos + 1 });
+            if (selected) await loadBoard(selected.id);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        }
+    };
+
+    // 人工处理：不创建/入队工作项，卡直接按目标列落状态，由人推进。
+    const handleManualMove = async (card: BoardCard, targetListName: "Todo" | "In Progress" | "Done" | "Backlog") => {
+        const dest = selected?.lists?.find((l) => l.name === targetListName);
+        if (!dest || !selected) return;
+        const maxPos = Math.max(0, ...(dest.cards || []).map((c) => c.position));
+        const status =
+            targetListName === "In Progress" ? "in_progress" : targetListName === "Done" ? "done" : "todo";
+        // 退回 Backlog 时恢复默认执行方式，下次拖拽重新选择 AI / 人工。
+        const handling = targetListName === "Backlog" ? "ai" : "manual";
+        try {
+            await updateCard(card.id, { list_id: dest.id, position: maxPos + 1, handling, status });
             if (selected) await loadBoard(selected.id);
         } catch (err) {
             setError(err instanceof Error ? err.message : String(err));
@@ -651,29 +679,52 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
 
     // 阶段迁移 → 特定操作（拖到某列弹什么操作框）。列语义（2026-10-28）：
     //   Backlog     = 候选任务（未入队 / 失败回收）
-    //   Todo        = 待执行（已入队，等调度器领取）
-    //   In Progress = 正在执行
+    //   Todo        = 待执行（可交给AI入队，或人工处理）
+    //   In Progress = 正在执行（AI 或人工）
     //   Review      = 正在审核（流水线自动进入）
     //   Done        = 完成
-    const getMoveAction = (card: BoardCard, fromList: string, toList: string) => {
+    const getMoveAction = (card: BoardCard, fromList: string, toList: string): MoveAction | null => {
+        // 人工处理选项：仅对没有真实工作项的卡开放（已入队/执行中的卡先「收回候选」）。
+        const manualOption = (target: "Todo" | "In Progress"): MoveOption | undefined => {
+            if (hasRealWorkItem(card)) return undefined;
+            return {
+                title: "人工处理",
+                desc:
+                    target === "Todo"
+                        ? "不创建/入队工作项，卡移到 Todo 由人处理；完成后可直接拖到 Done"
+                        : "卡移到 In Progress 由人处理（不进入 AI 工作流）",
+                confirm: "人工处理",
+                run: () => handleManualMove(card, target),
+            };
+        };
         if (toList === "Todo") {
             if (fromList === "Backlog") {
                 return {
-                    title: "交给工作流",
+                    title: "交给AI",
                     desc: "创建/重开工作项并入队（queued），卡移到 Todo 等调度器领取",
-                    confirm: "交给工作流",
+                    confirm: "交给AI",
                     run: () => handleHandOff(card, "Todo"),
+                    manual: manualOption("Todo"),
                 };
             }
             return null; // 执行中/审核中不能回待执行
         }
         if (toList === "In Progress") {
             if (fromList === "Backlog" || fromList === "Todo") {
+                if (isManualCard(card)) {
+                    return {
+                        title: "开始人工处理",
+                        desc: "卡移到 In Progress，由人处理（不进入 AI 工作流）",
+                        confirm: "开始人工处理",
+                        run: () => handleManualMove(card, "In Progress"),
+                    };
+                }
                 return {
-                    title: "立即执行",
+                    title: "立即交给AI执行",
                     desc: "入队并立即领取（并发满时留在 Todo，由调度器按优先级领取）",
-                    confirm: "立即执行",
+                    confirm: "立即交给AI执行",
                     run: () => handleHandOff(card, "In Progress"),
+                    manual: manualOption("In Progress"),
                 };
             }
             return null;
@@ -687,15 +738,25 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
                     run: () => decideCard(card, "approve"),
                 };
             }
-            if (fromList === "In Progress") {
-                return {
-                    title: "结束任务（验收完成）",
-                    desc: "停止在跑任务，工作项按合法阶梯 in_progress → in_review → approved → shipped，卡移到 Done",
-                    confirm: "结束任务",
-                    run: () => finishRunningCard(card, "done"),
-                };
+            if (fromList === "In Progress" || fromList === "Todo") {
+                if (isManualCard(card)) {
+                    return {
+                        title: "完成（人工验收）",
+                        desc: "人工处理完成，卡移到 Done（不触发 AI 流水线）",
+                        confirm: "完成",
+                        run: () => handleManualMove(card, "Done"),
+                    };
+                }
+                if (fromList === "In Progress") {
+                    return {
+                        title: "结束任务（验收完成）",
+                        desc: "停止在跑任务，工作项按合法阶梯 in_progress → in_review → approved → shipped，卡移到 Done",
+                        confirm: "结束任务",
+                        run: () => finishRunningCard(card, "done"),
+                    };
+                }
             }
-            return null; // 未执行的任务不能直接标完成（请先交给工作流）
+            return null; // 未执行的任务不能直接标完成（请先交给 AI 或选择人工处理）
         }
         if (toList === "Backlog") {
             if (fromList === "Review") {
@@ -706,18 +767,26 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
                     run: () => decideCard(card, "reject"),
                 };
             }
-            if (fromList === "In Progress") {
-                return {
-                    title: "终止任务",
-                    desc: "停止在跑任务，工作项 → rejected，卡回到 Backlog（可重新 hand-off 重跑）",
-                    confirm: "终止任务",
-                    run: () => finishRunningCard(card, "reject"),
-                };
-            }
-            if (fromList === "Todo") {
+            if (fromList === "In Progress" || fromList === "Todo") {
+                if (isManualCard(card)) {
+                    return {
+                        title: "退回候选",
+                        desc: "人工处理中的卡退回 Backlog，可重新选择交给AI或人工处理",
+                        confirm: "退回候选",
+                        run: () => handleManualMove(card, "Backlog"),
+                    };
+                }
+                if (fromList === "In Progress") {
+                    return {
+                        title: "终止任务",
+                        desc: "停止在跑任务，工作项 → rejected，卡回到 Backlog（可重新 hand-off 重跑）",
+                        confirm: "终止任务",
+                        run: () => finishRunningCard(card, "reject"),
+                    };
+                }
                 return {
                     title: "收回候选",
-                    desc: "把已入队的任务收回 Backlog（工作项 → open，可再次交给工作流）",
+                    desc: "把已入队的任务收回 Backlog（工作项 → open，可再次交给AI）",
                     confirm: "收回",
                     run: () => moveCardToList(card, "Backlog"),
                 };
@@ -738,6 +807,25 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
         setMoveActing(true);
         try {
             await action.run();
+        } catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+        } finally {
+            setMoveActing(false);
+            setMoveDialog(null);
+        }
+    };
+
+    // 操作框里的第二个选项：人工处理（不进入 AI 工作流）。
+    const confirmManualMove = async () => {
+        if (!moveDialog || moveActing) return;
+        const action = getMoveAction(moveDialog.card, moveDialog.fromList, moveDialog.toList);
+        if (!action?.manual) {
+            setMoveDialog(null);
+            return;
+        }
+        setMoveActing(true);
+        try {
+            await action.manual.run();
         } catch (err) {
             setError(err instanceof Error ? err.message : String(err));
         } finally {
@@ -1147,7 +1235,7 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
                                     >
                                         <div className="flex items-start justify-between gap-1">
                                             <p className="text-xs text-(--text-primary) leading-relaxed flex-1">
-                                                {card.title}
+                                                <span className="text-(--text-muted) font-mono">#{card.id}</span> {card.title}
                                             </p>
                                             <div className="flex gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
                                                 {(!card.work_item_no || card.work_item_no.startsWith("card-")) && ["Backlog", "Todo"].includes(list.name) && (
@@ -1157,7 +1245,7 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
                                                             handleHandOff(card);
                                                         }}
                                                         className="p-0.5 text-(--text-muted) hover:text-white"
-                                                        title="交给工作流（移到 Todo 列入队，等调度器领取；拖到 In Progress 则立即执行）"
+                                                        title="交给AI（移到 Todo 列入队，等调度器领取；拖到 In Progress 则立即执行）"
                                                     >
                                                         <Zap className="h-3 w-3" />
                                                     </button>
@@ -1211,7 +1299,11 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
                                                     👤 {card.assignee}
                                                 </span>
                                             )}
-                                            {card.work_item_no && !card.work_item_no.startsWith("card-") ? (
+                                            {card.handling === "manual" ? (
+                                                <span className="text-[9px] font-bold uppercase px-1 py-0.5 bg-amber-500/20 text-amber-300" title="人工处理：未进入 AI 工作流">
+                                                    人工处理
+                                                </span>
+                                            ) : card.work_item_no && !card.work_item_no.startsWith("card-") ? (
                                                 <span
                                                     className={`text-[9px] font-bold uppercase px-1 py-0.5 ${PIPELINE_BADGE[card.status || "todo"]?.cls ?? "bg-violet-500/20 text-violet-300"}`}
                                                     title={`工作项 ${card.work_item_no}（状态随流水线实时同步）`}
@@ -1219,10 +1311,10 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
                                                     {PIPELINE_BADGE[card.status || "todo"]?.label ?? card.status}
                                                 </span>
                                             ) : card.work_item_no?.startsWith("card-") ? (
-                                                // S9 §7.4：分诊 Bug 卡（未交给工作流，work_item_no 是卡关联 "card-<id>"）
-                                                <span className="text-[9px] font-bold uppercase px-1 py-0.5 bg-red-500/20 text-red-300" title={`分诊 Bug 卡（${card.work_item_no}）：拖到 Todo = 交给工作流`}>Bug</span>
+                                                // S9 §7.4：分诊 Bug 卡（未交给 AI，work_item_no 是卡关联 "card-<id>"）
+                                                <span className="text-[9px] font-bold uppercase px-1 py-0.5 bg-red-500/20 text-red-300" title={`分诊 Bug 卡（${card.work_item_no}）：拖到 Todo = 交给AI`}>Bug</span>
                                             ) : card.status === "ready_for_evolve" ? (
-                                                <span className="text-[9px] font-bold uppercase px-1 py-0.5 bg-blue-500/20 text-blue-300" title="已交给工作流，等待调度器建工作项入队">排队中</span>
+                                                <span className="text-[9px] font-bold uppercase px-1 py-0.5 bg-blue-500/20 text-blue-300" title="已交给AI，等待调度器建工作项入队">排队中</span>
                                             ) : card.status === "done" ? (
                                                 <span className="text-[9px] font-bold uppercase px-1 py-0.5 bg-green-500/20 text-green-300">已完成</span>
                                             ) : null}
@@ -1385,6 +1477,11 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
                                 <p className="text-xs text-(--text-secondary) leading-relaxed">
                                     {action.desc}
                                 </p>
+                                {action.manual && (
+                                    <p className="text-[10px] text-(--text-muted) mt-2">
+                                        或选择「{action.manual.title}」：{action.manual.desc}
+                                    </p>
+                                )}
                             </div>
                             <div className="p-4 border-t border-(--border-subtle) flex gap-2 justify-end">
                                 <button
@@ -1394,6 +1491,15 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
                                 >
                                     取消
                                 </button>
+                                {action.manual && (
+                                    <button
+                                        onClick={() => void confirmManualMove()}
+                                        disabled={moveActing}
+                                        className="px-4 py-2 text-xs border border-(--border-subtle) text-(--text-secondary) hover:bg-(--bg-elevated) disabled:opacity-50"
+                                    >
+                                        {moveActing ? "处理中…" : action.manual.confirm}
+                                    </button>
+                                )}
                                 <button
                                     onClick={() => void confirmMove()}
                                     disabled={moveActing}
@@ -1770,7 +1876,7 @@ export function BoardPage({ initialBoardName }: { initialBoardName?: string } = 
                                     )}
                                     {!execLoading && executions && executions.length === 0 && (
                                         <div className="text-xs text-(--text-muted)">
-                                            暂无执行记录——把卡拖进 Todo 交给工作流后，这里显示每次尝试的完整链路结果。
+                                            暂无执行记录——把卡拖进 Todo 交给AI（或选择人工处理）后，这里显示每次尝试的完整链路结果。
                                         </div>
                                     )}
                                     <div className="space-y-3">

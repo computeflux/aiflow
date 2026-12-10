@@ -43,7 +43,7 @@ func registerBoardCardLifecycleRoutes(
 		if len(items) == 0 {
 			// card_id 可能为 NULL（旧数据）→ 反向查：卡的 work_item_no → 工作项
 			var card db.BoardCard
-			if cerr := database.WithContext(ctx).Where("id = ?", id).First(&card).Error; cerr == nil && card.WorkItemNo != "" && !strings.HasPrefix(card.WorkItemNo, "card-") {
+			if cerr := database.WithContext(ctx).Where("id = ?", id).First(&card).Error; cerr == nil && card.WorkItemNo != "" && !workitem.IsCardRef(card.WorkItemNo) {
 				_ = database.WithContext(ctx).Where("no = ?", card.WorkItemNo).Order("id DESC").Find(&items).Error
 			}
 		}
@@ -155,50 +155,18 @@ func registerBoardCardLifecycleRoutes(
 		}
 		_ = ctx.ShouldBindJSON(&body)
 		outcome := strings.TrimSpace(body.Outcome)
-		var target, cardStatus, targetList string
-		switch outcome {
-		case "done":
-			target, cardStatus, targetList = workitem.StatusShipped, "done", "Done"
-		case "reject":
-			target, cardStatus, targetList = workitem.StatusRejected, "todo", "Backlog"
-		case "review":
-			// 「完成执行」（2026-11-03）：停掉当前任务，直接把工作项推成 in_review → 卡进 Review 列，
-			// 由人工看 diff。用于失败/卡住的任务：不必等流水线自己跑到 approving。
-			target, cardStatus, targetList = workitem.StatusInReview, "in_review", "Review"
-		default:
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "outcome must be done|reject|review"})
+		if !workitem.IsValidFinishOutcome(outcome) {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": workitem.ErrInvalidFinishOutcome.Error()})
 			return
 		}
 
-		// 关联工作项：优先 card.work_item_no（真实工作项号），否则按 card_id 反查最新
-		q := database.WithContext(ctx).Where("card_id = ?", card.ID)
-		if card.WorkItemNo != "" && !strings.HasPrefix(card.WorkItemNo, "card-") {
-			q = database.WithContext(ctx).Where("no = ?", card.WorkItemNo)
-		}
-		var item db.WorkItem
-		if err := q.Order("id DESC").First(&item).Error; err != nil {
-			ctx.JSON(http.StatusNotFound, gin.H{"error": "该卡没有关联工作项（尚未交给工作流）"})
+		// 关联工作项：卡片↔工作项关联唯一收口（LatestItemForCard）
+		item, lerr := workitem.LatestItemForCard(ctx, workitemStore, &card)
+		if lerr != nil {
+			ctx.JSON(http.StatusNotFound, gin.H{"error": "该卡没有关联工作项（尚未交给AI）"})
 			return
 		}
-		if workitem.IsTerminal(item.Status) {
-			// 例外：「完成执行」允许把已驳回的任务拉回 Review —— 只要它执行过（有 diff/审查记录），
-			// 人工就有理由直接看改动，而不是被迫重跑一遍。
-			if !(outcome == "review" && item.Status == workitem.StatusRejected) {
-				ctx.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("工作项已终结（%s），无法继续", item.Status)})
-				return
-			}
-		}
-
-		actor := authn.UserID(ctx)
-		if strings.TrimSpace(actor) == "" {
-			actor = "board"
-		}
-		reason := strings.TrimSpace(body.Reason)
-		if reason == "" {
-			reason = "看板手动结束"
-		}
-
-		// 已合入的改动不能“终止”，只能验收完成
+		// 关联进化单（hasTask=false = 无/已清理）：收口规则与「停任务」都以它为准
 		var task db.EvolveTask
 		hasTask := false
 		if item.EvolveTaskNo != "" {
@@ -206,18 +174,21 @@ func registerBoardCardLifecycleRoutes(
 				hasTask = true
 			}
 		}
-		if outcome == "reject" && hasTask && task.Status == "released" {
-			ctx.JSON(http.StatusConflict, gin.H{"error": "任务已合入 main，无法终止；如需收口请选择「验收完成」"})
+		var taskRef *db.EvolveTask
+		if hasTask {
+			taskRef = &task
+		}
+		// 收口规则（纯决策，单测见 workitem.PlanFinish）：终结态保护 / released 不可终止 / Done 必须已合入 main
+		target, cardStatus, targetList, perr := workitem.PlanFinish(outcome, item.Status, taskRef)
+		if perr != nil {
+			ctx.JSON(http.StatusConflict, gin.H{"error": perr.Error()})
 			return
 		}
-		// 红线（2026-11-03）：**代码必须合并到 main 才能进 Done**。
-		// 没有进化单（无法证明合并）或 merge_commit 为空 → 拒绝验收，卡继续停在 Review。
-		// 典型场景：人工「完成执行」停掉了任务，但代码根本没走合并。
-		if outcome == "done" {
-			if !hasTask || strings.TrimSpace(task.MergeCommit) == "" {
-				ctx.JSON(http.StatusConflict, gin.H{"error": "代码还没合并到 main，不能进 Done。请先把改动合入主分支（等 driver 合入，或人工合并后重新执行），卡会继续停在 Review"})
-				return
-			}
+
+		actor := authn.ActorOrDefault(ctx, "board")
+		reason := strings.TrimSpace(body.Reason)
+		if reason == "" {
+			reason = "看板手动结束"
 		}
 
 		// 1. 停掉在跑任务：待审批单先 reject（Decide 会联动把 approving 任务置 cancelled）
@@ -231,15 +202,17 @@ func registerBoardCardLifecycleRoutes(
 		}
 		if hasTask {
 			// 停掉在跑任务。
-			// outcome=review 用 "stopped" 而不是 "cancelled"：cancelled 会被 Feedback/看板投影
+			// outcome=review 用 stopped 而不是 cancelled：cancelled 会被 Feedback/看板投影
 			// 当成 rejected 拉回 Backlog，而我们要让卡留在 Review 等人工看 diff。
-			stopStatus := "cancelled"
-			if outcome == "review" {
-				stopStatus = "stopped"
+			stopStatus := db.EvolveTaskCancelled
+			if outcome == workitem.FinishOutcomeReview {
+				stopStatus = db.EvolveTaskStopped
 			}
+			// 只覆盖未定局的单：released/cancelled/rolled_back/expired 保持原样
+			// （failed 不在集合内——与重构前行为一致）。
 			if res := database.WithContext(ctx).Model(&db.EvolveTask{}).
 				Where("task_no = ? AND status NOT IN ?", item.EvolveTaskNo,
-					[]string{"released", "cancelled", "rolled_back", "expired"}).
+					[]string{db.EvolveTaskReleased, db.EvolveTaskCancelled, db.EvolveTaskRolledBack, db.EvolveTaskExpired}).
 				Update("status", stopStatus); res.Error != nil {
 				log.Printf("WARN: finish card %d: stop task %s: %v", card.ID, item.EvolveTaskNo, res.Error)
 			}
@@ -290,7 +263,6 @@ func registerBoardCardLifecycleRoutes(
 				return
 			}
 			if ap == nil {
-				id, _ := strconv.Atoi(ctx.Param("id"))
 				if decision != "approve" {
 					ctx.JSON(http.StatusNotFound, gin.H{"error": "该卡当前无待审批单（工作项未进入审批 / 已决策 / 非自动审批目标）"})
 					return
@@ -304,12 +276,8 @@ func registerBoardCardLifecycleRoutes(
 					ctx.JSON(http.StatusNotFound, gin.H{"error": "card not found"})
 					return
 				}
-				q := database.WithContext(ctx).Where("card_id = ?", card.ID)
-				if card.WorkItemNo != "" && !strings.HasPrefix(card.WorkItemNo, "card-") {
-					q = database.WithContext(ctx).Where("no = ?", card.WorkItemNo)
-				}
-				var item db.WorkItem
-				if err := q.Order("id DESC").First(&item).Error; err != nil || strings.TrimSpace(item.EvolveTaskNo) == "" {
+				item, lerr := workitem.LatestItemForCard(ctx, workitemStore, &card)
+				if lerr != nil || strings.TrimSpace(item.EvolveTaskNo) == "" {
 					ctx.JSON(http.StatusConflict, gin.H{"error": "该卡没有关联进化单，无法合并代码；如需结案请手工处理"})
 					return
 				}
@@ -322,28 +290,22 @@ func registerBoardCardLifecycleRoutes(
 					ctx.JSON(http.StatusOK, gin.H{"ok": true, "note": "代码已合并（" + task.MergeCommit[:min(8, len(task.MergeCommit))] + "），等回流轮推到 Done"})
 					return
 				}
-				if task.Status != "released" {
+				if task.Status != db.EvolveTaskReleased {
 					if err := database.WithContext(ctx).Model(&db.EvolveTask{}).
 						Where("task_no = ?", task.TaskNo).
-						Updates(map[string]any{"status": "released", "fail_reason": ""}).Error; err != nil {
+						Updates(map[string]any{"status": db.EvolveTaskReleased, "fail_reason": ""}).Error; err != nil {
 						serverError(database, "release task for merge", err)
 						return
 					}
 				}
-				actor := authn.UserID(ctx)
-				if strings.TrimSpace(actor) == "" {
-					actor = "board"
-				}
+				actor := authn.ActorOrDefault(ctx, "board")
 				apvStore.Log(ctx, actor, "card_approved_for_merge", fmt.Sprintf("card-%d", card.ID), map[string]any{
 					"work_item": item.No, "evolve_task": task.TaskNo, "prev_task_status": task.Status,
 				})
 				ctx.JSON(http.StatusOK, gin.H{"ok": true, "note": "已放行：驱动会把它合入 main（约 5 分钟一次），合入成功后才进 Done"})
 				return
 			}
-			approver := authn.UserID(ctx)
-			if strings.TrimSpace(approver) == "" {
-				approver = "board"
-			}
+			approver := authn.ActorOrDefault(ctx, "board")
 			var body struct {
 				Reason string `json:"reason"`
 			}
@@ -375,18 +337,14 @@ func registerBoardCardLifecycleRoutes(
 			ctx.JSON(http.StatusNotFound, gin.H{"error": "card not found"})
 			return
 		}
-		// 关联工作项：优先 card.work_item_no（真实工作项号），否则按 card_id 反查最新
-		q := database.WithContext(ctx).Where("card_id = ?", card.ID)
-		if card.WorkItemNo != "" && !strings.HasPrefix(card.WorkItemNo, "card-") {
-			q = database.WithContext(ctx).Where("no = ?", card.WorkItemNo)
-		}
-		var item db.WorkItem
-		if err := q.Order("id DESC").First(&item).Error; err != nil {
-			ctx.JSON(http.StatusNotFound, gin.H{"error": "该卡没有关联工作项（尚未交给工作流）"})
+		// 关联工作项：卡片↔工作项关联唯一收口（LatestItemForCard）
+		item, lerr := workitem.LatestItemForCard(ctx, workitemStore, &card)
+		if lerr != nil {
+			ctx.JSON(http.StatusNotFound, gin.H{"error": "该卡没有关联工作项（尚未交给AI）"})
 			return
 		}
 		if strings.TrimSpace(item.EvolveTaskNo) == "" {
-			ctx.JSON(http.StatusConflict, gin.H{"error": "该卡还没有进化单（尚未开始执行）；交给工作流后再点「跳过审核」"})
+			ctx.JSON(http.StatusConflict, gin.H{"error": "该卡还没有进化单（尚未开始执行）；交给AI后再点「跳过审核」"})
 			return
 		}
 		var task db.EvolveTask
@@ -399,8 +357,8 @@ func registerBoardCardLifecycleRoutes(
 		// 运行中的任务不改状态：本轮 reviewer 结束后下一轮自动生效（LLM 调用中无法安全打断）。
 		resumed := false
 		switch task.Status {
-		case "failed", "cancelled":
-			updates["status"] = "open"
+		case db.EvolveTaskFailed, db.EvolveTaskCancelled:
+			updates["status"] = db.EvolveTaskOpen
 			updates["fail_reason"] = ""
 			resumed = true
 		}
@@ -409,10 +367,7 @@ func registerBoardCardLifecycleRoutes(
 			serverError(database, "skip review", err)
 			return
 		}
-		actor := authn.UserID(ctx)
-		if strings.TrimSpace(actor) == "" {
-			actor = "board"
-		}
+		actor := authn.ActorOrDefault(ctx, "board")
 		apvStore.Log(ctx, actor, "review_skip_requested", task.TaskNo, map[string]any{
 			"card_id": card.ID, "work_item_no": item.No, "task_status": task.Status, "resumed": resumed,
 		})

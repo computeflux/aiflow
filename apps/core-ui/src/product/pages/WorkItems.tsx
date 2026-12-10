@@ -98,7 +98,7 @@ export function WorkItems() {
                 )}
                 {!loading && !error && list.length === 0 && (
                     <div className="text-sm text-(--text-muted) py-8 text-center">
-                        当前没有正在执行的工作项。看板卡「交给工作流」/ 产品拆解 / 审计 / Bug 分诊入队后，调度器会自动领取并在这里显示。
+                        当前没有正在执行的工作项。看板卡「交给AI」/ 产品拆解 / 审计 / Bug 分诊入队后，调度器会自动领取并在这里显示。
                     </div>
                 )}
                 {list.map((it) => {

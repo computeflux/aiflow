@@ -155,7 +155,7 @@ func (d *driver) createReleaseApproval(task *db.EvolveTask, out *coderOut, testR
 		return fmt.Errorf("create approval: %w", err)
 	}
 	task.ApprovalID = &apr.ID
-	d.setStatus(task, "approving")
+	d.setStatus(task, db.EvolveTaskApproving)
 	d.store.Log(d.ctx(), "evolve-driver", "approval_created", apr.ApprovalNo, map[string]any{
 		"task_no": task.TaskNo, "skill": task.TargetName, "version": version,
 	})
@@ -194,11 +194,7 @@ func (d *driver) taskFinishedExternally(taskNo string) bool {
 	if err := d.db.Model(&db.EvolveTask{}).Where("task_no = ?", taskNo).Pluck("status", &status).Error; err != nil {
 		return false
 	}
-	switch status {
-	case "released", "stopped", "cancelled", "failed", "rolled_back", "expired":
-		return true
-	}
-	return false
+	return db.IsEvolveTaskFinished(status)
 }
 
 // watchTaskFinished 返回一个 context：任务被外部完成时自动取消（用于杀掉在跑的 coder/reviewer）。
@@ -227,7 +223,7 @@ func (d *driver) taskCancelledExternally(taskNo string) bool {
 	if err := d.db.Model(&db.EvolveTask{}).Where("task_no = ?", taskNo).Pluck("status", &status).Error; err != nil {
 		return false
 	}
-	return status == "cancelled"
+	return status == db.EvolveTaskCancelled
 }
 
 func (d *driver) setStatus(task *db.EvolveTask, status string) {
@@ -239,7 +235,7 @@ func (d *driver) setStatus(task *db.EvolveTask, status string) {
 }
 
 func (d *driver) cancel(task *db.EvolveTask, reason string) {
-	task.Status = "cancelled"
+	task.Status = db.EvolveTaskCancelled
 	d.save(task)
 	d.store.Log(d.ctx(), "evolve-driver", "task_cancelled", task.TaskNo,
 		map[string]any{"reason": reason, "target": task.TargetName})
@@ -261,7 +257,7 @@ func (d *driver) rejectToHuman(task *db.EvolveTask, stage, reason string) {
 // 置 status=failed（workitem.Feedback 对 failed 走 default → 工作项保持 in_progress → 卡片留在 In Progress）。
 // 与 cancel 的区别：cancel = 人工终止 / 无效工作（卡片回 Backlog）；failed = 可续接的失败。
 func (d *driver) failTask(task *db.EvolveTask, stage, reason string) {
-	task.Status = "failed"
+	task.Status = db.EvolveTaskFailed
 	task.FailReason = tail(stage+": "+reason, 4000)
 	d.save(task)
 	d.store.Log(d.ctx(), "evolve-driver", "task_failed", task.TaskNo, map[string]any{
@@ -274,8 +270,8 @@ func (d *driver) failTask(task *db.EvolveTask, stage, reason string) {
 func (d *driver) save(task *db.EvolveTask) {
 	// 外部（看板「结束任务」）已置 cancelled：db.Save 是整行覆盖，绝不能把它写回复运行态。
 	// 否则取消会在下一次 save 时被静默“复活”（2026-10-28）。
-	if task.Status != "cancelled" && d.taskCancelledExternally(task.TaskNo) {
-		task.Status = "cancelled"
+	if task.Status != db.EvolveTaskCancelled && d.taskCancelledExternally(task.TaskNo) {
+		task.Status = db.EvolveTaskCancelled
 	}
 	// JSON 列不接受空字符串（MySQL 9.2："The document is empty"）→ 空值写 NULL
 	omit := make([]string, 0, 2)

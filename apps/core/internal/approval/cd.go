@@ -56,8 +56,8 @@ func (s *Store) RunCD(ctx context.Context, a *db.Approval) error {
 		var projN int64
 		if s.db.WithContext(ctx).Table("projects").Where("name = ?", projectName).Count(&projN).Error == nil && projN > 0 {
 			if res := s.db.WithContext(ctx).Model(&db.EvolveTask{}).
-				Where("approval_id = ? AND status = ?", a.ID, "approving").
-				Update("status", "released"); res.Error != nil {
+				Where("approval_id = ? AND status = ?", a.ID, db.EvolveTaskApproving).
+				Update("status", db.EvolveTaskReleased); res.Error != nil {
 				log.Printf("WARN: set evolve task released for project target %s: %v", a.ApprovalNo, res.Error)
 			}
 			s.Log(ctx, "cd", "project_target_released", a.ApprovalNo, map[string]any{

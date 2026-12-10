@@ -20,7 +20,7 @@ type CardSyncResult struct {
 
 // SyncCards 把看板中 status=ready_for_evolve 且尚未关联工作项（work_item_no=”）的卡，
 // 转为**需求工作项**入统一队列（§7.6 看板入队）——这是"工作看板 → 工作项流水线"的桥：
-// 用户在看板把卡标记为 ready_for_evolve（= 交给工作流），调度器每轮扫描一次，
+// 用户在看板把卡标记为 ready_for_evolve（= 交给AI），调度器每轮扫描一次，
 // 建需求工作项（kind=requirement）并双向关联卡↔工作项；无明确目标/目标非已注册启用项目 → rejected（回 Backlog）。
 // 已关联（work_item_no 非空）的卡不重复建（幂等）；需求是已定义的任务（无需 AI 分诊），
 // 直接落 triaged（→ queued 合法），不经 open。
@@ -134,7 +134,7 @@ func IsCardRef(s string) bool {
 	return strings.HasPrefix(s, "card-")
 }
 
-// HandOffCard 看板卡被移动到 **In Progress 列 = 交给工作流**（§7.6 看板为核心）：
+// HandOffCard 看板卡被移动到 **In Progress 列 = 交给AI**（§7.6 看板为核心）：
 //   - 未关联工作项（含仅卡关联 "card-<id>"）→ 建工作项（Bug 卡 kind=bug）+ 双向关联；
 //   - 已关联且未完结（open/triaged → 入队 queued；queued/in_progress/in_review/approved → 不操作）；
 //   - 已关联且 expired → 重新入队（queued）；
@@ -174,7 +174,7 @@ func HandOffCard(ctx context.Context, store *Store, w ScoreWeights, c *db.BoardC
 	}
 }
 
-// QueueFromPreTriage 把"未入队"的工作项推进到 queued（人工交给工作流 / 确认分诊 / 审计提案）。
+// QueueFromPreTriage 把"未入队"的工作项推进到 queued（人工交给AI / 确认分诊 / 审计提案）。
 // 状态机**不允许 open → queued**（跳过分诊，见 validTransitions 注释与 item_test）：
 // 故 open 先补 triaged 一步，triaged 直接入队。status 传工作项当前状态。
 func QueueFromPreTriage(ctx context.Context, store *Store, no, status string) error {
@@ -272,7 +272,7 @@ func CardStatusFromItem(status string) string {
 	case StatusRejected, StatusExpired:
 		return "todo"
 	case StatusOpen, StatusTriaged:
-		// 候选（未入队）/被收回 → Backlog，不能显示成“排队中”（那样卡看着像已交给工作流，实际不会被调度）。
+		// 候选（未入队）/被收回 → Backlog，不能显示成“排队中”（那样卡看着像已交给AI，实际不会被调度）。
 		return "todo"
 	case StatusInProgress:
 		return "in_progress"

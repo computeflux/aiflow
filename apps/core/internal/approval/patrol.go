@@ -111,7 +111,7 @@ func (s *Store) CreatePatrolApproval(ctx context.Context, skillName string, find
 			Source:     "patrol",
 			Evidence:   mustJSONString(evidence),
 			TargetName: skillName,
-			Status:     "open",
+			Status:     db.EvolveTaskOpen,
 			CreatedAt:  now,
 		}
 		if err := s.db.WithContext(ctx).Create(task).Error; err != nil {

@@ -29,7 +29,7 @@ func (d *driver) mergeBlockedByUnmerged() (string, bool) {
 		return "", false
 	}
 	var t db.EvolveTask
-	if err := d.db.Where("status = ? AND (merge_commit IS NULL OR merge_commit = '') AND (pr_error IS NULL OR pr_error = '')", "released").
+	if err := d.db.Where("status = ? AND (merge_commit IS NULL OR merge_commit = '') AND (pr_error IS NULL OR pr_error = '')", db.EvolveTaskReleased).
 		Order("id").First(&t).Error; err != nil {
 		return "", false
 	}
@@ -52,7 +52,7 @@ func (d *driver) tick() {
 	// 注：发布跟进（maybePublish）与陈旧回收（reapStaleTasks）已拆到独立 ticker 协程（见 main），
 	// 不在此处串行——否则 runTask 跑长任务时会把 released → mergeToMain 馔死。
 	var task db.EvolveTask
-	if err := d.db.Where("status = ?", "open").Order("id").First(&task).Error; err != nil {
+	if err := d.db.Where("status = ?", db.EvolveTaskOpen).Order("id").First(&task).Error; err != nil {
 		return // 无待处理进化单
 	}
 	log.Printf("evolve: picked task %s (%s, source=%s)", task.TaskNo, task.TargetName, task.Source)
@@ -66,15 +66,14 @@ func (d *driver) tick() {
 // 幂等：worktree 保留（ensureWorktree 复用）+ session_id 保留（pi-web 会话续接），coder 从上次中断处继续。
 func (d *driver) recoverInterruptedTasks() {
 	var tasks []db.EvolveTask
-	if err := d.db.Where("status IN ?",
-		[]string{"coding", "reviewing", "sandboxing", "testing"}).
+	if err := d.db.Where("status IN ?", db.EvolveTaskRunningStatuses).
 		Find(&tasks).Error; err != nil {
 		log.Printf("WARN: recover interrupted tasks: %v", err)
 		return
 	}
 	for i := range tasks {
 		t := &tasks[i]
-		if err := d.db.Model(t).Update("status", "open").Error; err != nil {
+		if err := d.db.Model(t).Update("status", db.EvolveTaskOpen).Error; err != nil {
 			log.Printf("WARN: reset interrupted task %s: %v", t.TaskNo, err)
 			continue
 		}
@@ -94,8 +93,7 @@ func (d *driver) reapStaleTasks() {
 	}
 	cutoff := time.Now().Add(-time.Duration(d.cfg.StaleSec) * time.Second)
 	var tasks []db.EvolveTask
-	if err := d.db.Where("status IN ? AND updated_at < ?",
-		[]string{"coding", "reviewing", "sandboxing", "testing"}, cutoff).
+	if err := d.db.Where("status IN ? AND updated_at < ?", db.EvolveTaskRunningStatuses, cutoff).
 		Find(&tasks).Error; err != nil {
 		log.Printf("WARN: reap stale tasks: %v", err)
 		return
@@ -105,7 +103,7 @@ func (d *driver) reapStaleTasks() {
 		if t.TaskNo == d.runningTaskNo() {
 			continue // 本进程正在跑：不是陈旧，是无进度上报
 		}
-		if err := d.db.Model(t).Update("status", "open").Error; err != nil {
+		if err := d.db.Model(t).Update("status", db.EvolveTaskOpen).Error; err != nil {
 			log.Printf("WARN: reset stale task %s: %v", t.TaskNo, err)
 			continue
 		}
@@ -130,7 +128,7 @@ func (d *driver) wtManager() *worktreeManager {
 func (d *driver) activeTaskNos() (map[string]bool, error) {
 	active := map[string]bool{}
 	var tasks []db.EvolveTask
-	if err := d.db.Where("status IN ?", []string{"open", "coding", "reviewing", "sandboxing", "testing", "approving"}).
+	if err := d.db.Where("status IN ?", db.EvolveTaskActiveStatuses).
 		Find(&tasks).Error; err != nil {
 		return nil, fmt.Errorf("scan active tasks: %w", err)
 	}
@@ -138,14 +136,14 @@ func (d *driver) activeTaskNos() (map[string]bool, error) {
 		active[t.TaskNo] = true
 	}
 	var unmerged []db.EvolveTask
-	if err := d.db.Where("status = ? AND (merge_commit IS NULL OR merge_commit = '')", "released").Find(&unmerged).Error; err != nil {
+	if err := d.db.Where("status = ? AND (merge_commit IS NULL OR merge_commit = '')", db.EvolveTaskReleased).Find(&unmerged).Error; err != nil {
 		return nil, fmt.Errorf("scan unmerged released tasks: %w", err)
 	}
 	for _, t := range unmerged {
 		active[t.TaskNo] = true
 	}
 	var failed []db.EvolveTask
-	if err := d.db.Where("status IN ?", []string{"failed", "cancelled"}).Find(&failed).Error; err != nil {
+	if err := d.db.Where("status IN ?", []string{db.EvolveTaskFailed, db.EvolveTaskCancelled}).Find(&failed).Error; err != nil {
 		return nil, fmt.Errorf("scan failed tasks: %w", err)
 	}
 	for _, t := range failed {

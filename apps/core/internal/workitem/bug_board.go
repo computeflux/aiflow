@@ -11,7 +11,7 @@ import (
 )
 
 // BugBoardName 是工作看板里的 Bug 看板名（§7.4 重设：Bug 队列 = Bug 看板）——
-// 分诊产出**卡**（Backlog 列，status=todo，等人工拖到 In Progress = 交给工作流），
+// 分诊产出**卡**（Backlog 列，status=todo，等人工拖到 In Progress = 交给AI），
 // 入队/状态镜像/PR 查看/执行记录全部复用看板机制，相同的功能只做一次。
 const BugBoardName = "Bug"
 
@@ -26,7 +26,7 @@ func ensureBugBoard(ctx context.Context, store *Store) (boardID, backlogListID u
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return 0, 0, fmt.Errorf("query bug board: %w", err)
 		}
-		board = db.Board{Name: BugBoardName, Description: "错误日志 AI 分诊 → Bug 卡（拖到 In Progress = 交给工作流）"}
+		board = db.Board{Name: BugBoardName, Description: "错误日志 AI 分诊 → Bug 卡（拖到 In Progress = 交给AI）"}
 		if err := store.database.WithContext(ctx).Create(&board).Error; err != nil {
 			return 0, 0, fmt.Errorf("create bug board: %w", err)
 		}
@@ -70,7 +70,7 @@ func findListByName(ctx context.Context, store *Store, boardID uint, name string
 
 // buildBugCard 把错误簇 + 分诊判定组装成 Bug 看板卡（§7.4）：
 // target_name = 分诊判定的目标项目/技能名（S9.8 §7.10 专门字段，hand-off 时 cardTarget 推导目标）、
-// labels = "bug"（纯 kind 展示）、priority 由 severity 映射、status=todo（等人工拖 In Progress 交给工作流）、
+// labels = "bug"（纯 kind 展示）、priority 由 severity 映射、status=todo（等人工拖 In Progress 交给AI）、
 // source=error_log、source_ref = 簇键（去重键）、frequency = 出现次数。
 func buildBugCard(backlogListID uint, c *errorCluster, d *TriageDecision) *db.BoardCard {
 	title := fmt.Sprintf("[%s/%s] %s", c.System, c.Source, truncate(c.NormMsg, 80))

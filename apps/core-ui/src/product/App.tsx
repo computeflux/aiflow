@@ -9,7 +9,7 @@ import { WorkItems } from "./pages/WorkItems";
 import { Approvals } from "./pages/Approvals";
 import { DocsPage } from "./pages/DocsPage";
 
-// S9 §7.4 重设：Bug 队列 = 工作看板里的 Bug 看板（复用看板机制：拖 In Progress = 交给工作流）
+// S9 §7.4 重设：Bug 队列 = 工作看板里的 Bug 看板（复用看板机制：拖 In Progress = 交给AI）
 // 2026-10-19：工作项中心 / 审批中心 从运维中心移入本板块；新增「文档」（仓库 docs/ 浏览编辑）。
 // 2026-10-19：去掉「产品情报」页（S7 拆解能力由「文档 → 拆解为任务」与看板 AI 助手承接），
 // 本板块默认页 = 工作看板（/product/ 直接进看板）。

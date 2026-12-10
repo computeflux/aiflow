@@ -3,6 +3,7 @@ import {
     Bot,
     Send,
     Check,
+    Cpu,
     Loader2,
     Trash2,
     Plus,
@@ -12,7 +13,7 @@ import {
     ChevronsLeft,
 } from "lucide-react";
 import { authFetch, getApiBase, type Board } from "../api";
-import { streamEndpoint } from "../ai-backend";
+import { streamEndpoint, modelsEndpoint } from "../ai-backend";
 import { redirectToLogin, readStoredSession } from "../sso";
 
 // 401 未登录标记：authFetch 已派发 auth:required（SsoGate 会跳登录），
@@ -72,6 +73,38 @@ function loadSessions(pageKey: string): ChatSession[] {
 
 function saveSessions(pageKey: string, sessions: ChatSession[]) {
     localStorage.setItem(`ai-chats-${pageKey}`, JSON.stringify(sessions));
+}
+
+// ---------------------------------------------------------------------------
+// 窗口级模型选择（2026-12-08）
+//
+// sessionStorage 每个标签页独立——本窗口选的模型不影响其他窗口（localStorage
+// 会同源跨窗口共享，恰是这里不要的）。空串 = 跟随 ai-flow 全局默认模型。
+// 目录（ai-flow GET /models，脱敏）拉不到时不显示下拉、不阻断对话。
+// ---------------------------------------------------------------------------
+
+const MODEL_STORAGE_KEY = "ai-window-model";
+
+interface ModelOption {
+    model_name: string;
+    enabled?: boolean;
+}
+
+function loadStoredModel(): string {
+    try {
+        return sessionStorage.getItem(MODEL_STORAGE_KEY) || "";
+    } catch {
+        return "";
+    }
+}
+
+function saveStoredModel(m: string) {
+    try {
+        if (m) sessionStorage.setItem(MODEL_STORAGE_KEY, m);
+        else sessionStorage.removeItem(MODEL_STORAGE_KEY);
+    } catch {
+        /* sessionStorage 不可用 → 本次会话内生效，不持久 */
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -344,6 +377,13 @@ export function AIPanel({
     const [sessions, setSessions] = useState<ChatSession[]>([]);
     const [activeId, setActiveId] = useState<string | null>(null);
     const [input, setInput] = useState("");
+    // 窗口级模型（sessionStorage 按窗口隔离）："" = ai-flow 全局默认。
+    const [model, setModel] = useState<string>(loadStoredModel);
+    const [models, setModels] = useState<ModelOption[]>([]);
+    const [defaultModel, setDefaultModel] = useState("");
+    // 模型弹出菜单（输入框左侧图标按钮触发）：点外部 / 收起面板时关闭
+    const [modelMenuOpen, setModelMenuOpen] = useState(false);
+    const modelMenuRef = useRef<HTMLDivElement | null>(null);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [isAuthError, setIsAuthError] = useState(false);
@@ -375,6 +415,65 @@ export function AIPanel({
 
     const active = sessions.find((s) => s.id === activeId) || null;
     const messages = active?.messages || [];
+
+    // 面板打开时拉模型目录（仅 board 模式：mindmap 对话走 workflow-api /mindmap-chat，
+    // 没有窗口级模型概念）。窗口上次选的模型已不在目录（被删/被停）→ 回退默认。
+    useEffect(() => {
+        if (!open || mode !== "board") return;
+        let cancelled = false;
+        authFetch(modelsEndpoint())
+            .then((r) => (r.ok ? r.json() : null))
+            .then(
+                (
+                    data: { models?: ModelOption[]; active_model?: string } | null,
+                ) => {
+                    if (cancelled || !data) return;
+                    const list = (data.models || []).filter(
+                        (m) => m.model_name && m.enabled !== false,
+                    );
+                    setModels(list);
+                    setDefaultModel(data.active_model || "");
+                    // 存储与 state 始终同步（变更处双写），这里读存储即当前选择
+                    const stored = loadStoredModel();
+                    if (stored && !list.some((m) => m.model_name === stored)) {
+                        saveStoredModel("");
+                        setModel("");
+                    }
+                },
+            )
+            .catch(() => {
+                /* 目录拉取失败 → 不显示下拉，对话照常走后端默认模型 */
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [open, mode]);
+
+    // 模型菜单：点外部关闭（捕获阶段不需要，菜单内点击不会先触发 document 移除）
+    useEffect(() => {
+        if (!modelMenuOpen) return;
+        const onDown = (e: MouseEvent) => {
+            if (
+                modelMenuRef.current &&
+                !modelMenuRef.current.contains(e.target as Node)
+            ) {
+                setModelMenuOpen(false);
+            }
+        };
+        document.addEventListener("mousedown", onDown);
+        return () => document.removeEventListener("mousedown", onDown);
+    }, [modelMenuOpen]);
+
+    // 面板收起时重置菜单态（重新打开不带半开状态）
+    useEffect(() => {
+        if (!open) setModelMenuOpen(false);
+    }, [open]);
+
+    const pickModel = (m: string) => {
+        setModel(m);
+        saveStoredModel(m);
+        setModelMenuOpen(false);
+    };
 
     // 外部打开信号（DocsPage 工具栏按钮 / 收起态 rail）：每 +1 一次就打开面板。
     // 用 ref 记住上一次的值，避免挂载时就自动打开。（原 openPanel 预填输入
@@ -524,6 +623,9 @@ export function AIPanel({
                             session,
                             user_id: readStoredSession()?.address ?? "0",
                             content,
+                            // 窗口级模型覆盖（"" = 后端默认）：ai-flow SetupTurn 对照目录解析，
+                            // 未知模型名 fail-open 回退默认（不中断会话）。
+                            model,
                         }),
                     },
                 );
@@ -1059,6 +1161,93 @@ export function AIPanel({
                     {active && (
                         <div className="p-3 border-t border-(--border-default) shrink-0">
                             <div className="flex gap-2 items-end">
+                                {mode === "board" && models.length > 0 && (
+                                    <div
+                                        className="relative shrink-0"
+                                        ref={modelMenuRef}
+                                    >
+                                        <button
+                                            type="button"
+                                            onClick={() =>
+                                                setModelMenuOpen((v) => !v)
+                                            }
+                                            disabled={loading}
+                                            title={
+                                                model
+                                                    ? `本窗口模型：${model} · 点击切换（仅影响本窗口）`
+                                                    : `本窗口模型：默认${defaultModel ? `（${defaultModel}）` : ""} · 点击切换（仅影响本窗口）`
+                                            }
+                                            className={`relative border p-2 transition-colors disabled:opacity-50 ${
+                                                model
+                                                    ? "border-(--accent)/40 text-(--accent)"
+                                                    : "border-(--border-default) text-(--text-muted) hover:border-white hover:text-white"
+                                            }`}
+                                        >
+                                            <Cpu className="h-4 w-4" />
+                                            {model && (
+                                                <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 bg-(--accent)" />
+                                            )}
+                                        </button>
+                                        {modelMenuOpen && (
+                                            <div className="absolute bottom-full left-0 z-30 mb-2 w-48 border border-(--border-default) bg-(--bg-elevated) shadow-xl">
+                                                <div className="border-b border-(--border-default) px-3 py-1.5 text-[10px] text-(--text-muted)">
+                                                    本窗口模型（不影响其他窗口）
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                        pickModel("")
+                                                    }
+                                                    className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs hover:bg-(--bg-surface) ${
+                                                        model === ""
+                                                            ? "text-white"
+                                                            : "text-(--text-secondary)"
+                                                    }`}
+                                                >
+                                                    <span className="truncate">
+                                                        默认
+                                                        {defaultModel
+                                                            ? `·${defaultModel}`
+                                                            : ""}
+                                                    </span>
+                                                    {model === "" && (
+                                                        <Check className="h-3 w-3 shrink-0 text-(--accent)" />
+                                                    )}
+                                                </button>
+                                                {models.map((m) => {
+                                                    const selected =
+                                                        model === m.model_name;
+                                                    return (
+                                                        <button
+                                                            key={m.model_name}
+                                                            type="button"
+                                                            onClick={() =>
+                                                                pickModel(
+                                                                    m.model_name,
+                                                                )
+                                                            }
+                                                            className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs hover:bg-(--bg-surface) ${
+                                                                selected
+                                                                    ? "text-white"
+                                                                    : "text-(--text-secondary)"
+                                                            }`}
+                                                        >
+                                                            <span
+                                                                className="truncate"
+                                                                title={m.model_name}
+                                                            >
+                                                                {m.model_name}
+                                                            </span>
+                                                            {selected && (
+                                                                <Check className="h-3 w-3 shrink-0 text-(--accent)" />
+                                                            )}
+                                                        </button>
+                                                    );
+                                                })}
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
                                 <textarea
                                     value={input}
                                     onChange={(e) => {

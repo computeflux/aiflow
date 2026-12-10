@@ -1,35 +1,32 @@
 package agentcli
 
 import (
-	"io"
-	"strings"
+	"reflect"
 	"testing"
 )
 
-func TestLoadCoderToolPresetDefaultsToFull(t *testing.T) {
-	t.Setenv("PI_TOOL_PRESET", "")
-	if got := LoadCoderToolPreset(io.Discard); got != "full" {
-		t.Fatalf("默认应为 full，得到 %q", got)
+// TestExpandToolPreset 预设名 → 显式工具数组（pi-web resolveToolSelection 拒绝
+// toolNames+toolPreset 同传，adapter 必须下发显式数组；full 顺序为测试契约）。
+func TestExpandToolPreset(t *testing.T) {
+	full := []string{"read", "bash", "edit", "write", "grep", "find", "ls"}
+	cases := []struct {
+		name   string
+		preset string
+		want   []string
+	}{
+		{"full 七工具（顺序契约）", "full", full},
+		{"default", "default", []string{"read", "bash", "edit", "write"}},
+		{"read-only", "read-only", []string{"read", "grep", "find", "ls"}},
+		{"none 空数组", "none", []string{}},
+		{"非法值回落 full", "bogus", full},
+		{"空值回落 full", "", full},
 	}
-}
-
-func TestLoadCoderToolPresetOverride(t *testing.T) {
-	for _, preset := range []string{"none", "read-only", "default", "full", " FULL "} {
-		t.Setenv("PI_TOOL_PRESET", preset)
-		want := strings.ToLower(strings.TrimSpace(preset))
-		if got := LoadCoderToolPreset(io.Discard); got != want {
-			t.Fatalf("PI_TOOL_PRESET=%q 应得到 %q，得到 %q", preset, want, got)
-		}
-	}
-}
-
-func TestLoadCoderToolPresetFallsBackOnInvalid(t *testing.T) {
-	t.Setenv("PI_TOOL_PRESET", "everything")
-	var log strings.Builder
-	if got := LoadCoderToolPreset(&log); got != "full" {
-		t.Fatalf("非法值应回落 full，得到 %q", got)
-	}
-	if !strings.Contains(log.String(), "非法") {
-		t.Fatalf("应记录非法值告警，得到 %q", log.String())
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ExpandToolPreset(tc.preset)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("ExpandToolPreset(%q) = %v, want %v", tc.preset, got, tc.want)
+			}
+		})
 	}
 }

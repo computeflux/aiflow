@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/computeflux/ai-flow/pkg/agent"
 	"github.com/computeflux/ai-flow/pkg/bus"
 )
 
@@ -33,7 +34,7 @@ func TestHandlerChatRoundTrip(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	body := `{"board_id":7,"session":"s1","user_id":"42","content":"建一张卡"}`
+	body := `{"board_id":7,"session":"s1","user_id":"42","content":"建一张卡","model":"win-model-x"}`
 	req, err := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("new request: %v", err)
@@ -63,6 +64,10 @@ func TestHandlerChatRoundTrip(t *testing.T) {
 		if tok == nil {
 			t.Errorf("inbound ValueCtx has no board turn")
 			return
+		}
+		// 窗口级模型覆盖随 ValueCtx 到达消费端（SetupTurn 据此选模型）
+		if got := agent.ModelOverrideFromContext(msg.ValueCtx); got != "win-model-x" {
+			t.Errorf("model override = %q, want %q", got, "win-model-x")
 		}
 		tok.AddCall("create_card", map[string]any{"list_id": float64(3), "title": "x"})
 		msgOut := bus.OutboundMessage{

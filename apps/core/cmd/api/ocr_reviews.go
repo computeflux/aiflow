@@ -132,8 +132,8 @@ func parseReviewJSON(raw string) *ocrReviewParsed {
 // reviewStatusOrder 进化单状态机顺序（用于推导步骤完成度）。
 // open → coding → reviewing → sandboxing → testing → approving → released
 var reviewStatusOrder = map[string]int{
-	"open": 0, "coding": 1, "reviewing": 2, "sandboxing": 3,
-	"testing": 4, "approving": 5, "released": 6,
+	db.EvolveTaskOpen: 0, db.EvolveTaskCoding: 1, db.EvolveTaskReviewing: 2, db.EvolveTaskSandboxing: 3,
+	db.EvolveTaskTesting: 4, db.EvolveTaskApproving: 5, db.EvolveTaskReleased: 6,
 }
 
 // buildReviewSteps 从任务状态 + 审计事件推导各步骤的状态与时间戳。
@@ -180,12 +180,12 @@ func buildReviewSteps(task *db.EvolveTask, events []ocrReviewEvent) []ocrReviewS
 	}
 	defs := []stepDef{
 		{"created", 0, ""},
-		{"coding", 1, "coder_done"},
-		{"reviewing", 2, "reviewer_done"},
-		{"sandboxing", 3, "sandbox_done"},
-		{"testing", 4, ""},
-		{"approving", 5, "approval_created"},
-		{"released", 6, ""},
+		{db.EvolveTaskCoding, 1, "coder_done"},
+		{db.EvolveTaskReviewing, 2, "reviewer_done"},
+		{db.EvolveTaskSandboxing, 3, "sandbox_done"},
+		{db.EvolveTaskTesting, 4, ""},
+		{db.EvolveTaskApproving, 5, "approval_created"},
+		{db.EvolveTaskReleased, 6, ""},
 	}
 
 	steps := make([]ocrReviewStep, 0, len(defs))

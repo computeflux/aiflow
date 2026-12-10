@@ -139,16 +139,16 @@ func effectiveItemStatusRaw(item db.WorkItem, task db.EvolveTask) string {
 		return item.Status
 	}
 	switch task.Status {
-	case "approving":
+	case db.EvolveTaskApproving:
 		return workitem.StatusInReview
-	case "released":
+	case db.EvolveTaskReleased:
 		// 已审批发布，但**未合入主分支**（合并冲突 / 合入暂停 / PR 待人工合并）
 		// → 停在 Review：主干上没有这段代码，不能显示成 Done，更不能让下游卡误以为可开始。
 		if strings.TrimSpace(task.MergeCommit) == "" {
 			return workitem.StatusInReview
 		}
 		return workitem.StatusShipped
-	case "cancelled", "rolled_back":
+	case db.EvolveTaskCancelled, db.EvolveTaskRolledBack:
 		// 人工已经把工作项推进到 in_review / approved（看板「完成执行」）时，
 		// 不能被旧进化单的 cancelled 拉回 Backlog。
 		// 注：shipped 不在此列 —— 没合并就不能 Done（由上层红线拦），
@@ -158,16 +158,16 @@ func effectiveItemStatusRaw(item db.WorkItem, task db.EvolveTask) string {
 			return item.Status
 		}
 		return workitem.StatusRejected
-	case "failed":
+	case db.EvolveTaskFailed:
 		// 2026-11-03：失败不打回 Backlog —— 卡片留在 In Progress，等人工选
 		// 「续接执行 / 完成执行 / 终止」。
 		return workitem.StatusInProgress
-	case "stopped":
+	case db.EvolveTaskStopped:
 		// 看板「完成执行」人工停掉的任务：以工作项状态为准（通常已是 in_review → Review 列）。
 		return item.Status
-	case "expired":
+	case db.EvolveTaskExpired:
 		return workitem.StatusExpired
-	case "open", "coding", "reviewing", "sandboxing", "testing":
+	case db.EvolveTaskOpen, db.EvolveTaskCoding, db.EvolveTaskReviewing, db.EvolveTaskSandboxing, db.EvolveTaskTesting:
 		return workitem.StatusInProgress
 	default:
 		return item.Status

@@ -95,7 +95,7 @@ func createEvolveTaskForCard(ctx context.Context, database *gorm.DB, cardID uint
 		Source:     "card",
 		Evidence:   string(evidence),
 		TargetName: t.TargetName,
-		Status:     "open",
+		Status:     db.EvolveTaskOpen,
 	}
 	if err := database.WithContext(ctx).Create(&task).Error; err != nil {
 		return "", err

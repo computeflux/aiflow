@@ -25,7 +25,7 @@ func (d *driver) createPRs() {
 		return // GITHUB_TOKEN 未配置：启动时已一次性提示（不逐轮刷错误）
 	}
 	var tasks []db.EvolveTask
-	if err := d.db.Where("status IN ? AND approval_id IS NOT NULL AND (pr_url IS NULL OR pr_url = '') AND (pr_error IS NULL OR pr_error = '')", []string{"approving", "released"}).Find(&tasks).Error; err != nil {
+	if err := d.db.Where("status IN ? AND approval_id IS NOT NULL AND (pr_url IS NULL OR pr_url = '') AND (pr_error IS NULL OR pr_error = '')", []string{db.EvolveTaskApproving, db.EvolveTaskReleased}).Find(&tasks).Error; err != nil {
 		log.Printf("WARN: scan tasks for PR: %v", err)
 		return
 	}

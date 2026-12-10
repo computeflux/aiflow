@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/wetee/ai-workflow/internal/db"
+	"github.com/wetee/ai-workflow/internal/workitem"
 )
 
 // driver_worktree_gc.go：进化 worktree 清理（已合并任务回收）与工作项状态回流。
@@ -122,13 +123,13 @@ func (d *driver) syncWorkItemOnRun(task *db.EvolveTask) {
 	if err := d.db.Where("no = ?", itemNo).First(&item).Error; err != nil {
 		return // 工作项已清理 → 不动（不阻断任务）
 	}
-	if item.Status != "in_progress" {
+	if item.Status != workitem.StatusInProgress {
 		if err := d.db.Model(&db.WorkItem{}).Where("no = ?", itemNo).
-			Updates(map[string]any{"status": "in_progress", "updated_at": time.Now()}).Error; err != nil {
+			Updates(map[string]any{"status": workitem.StatusInProgress, "updated_at": time.Now()}).Error; err != nil {
 			log.Printf("WARN: revive work item %s: %v", itemNo, err)
 		} else {
 			d.store.Log(d.ctx(), "evolve-driver", "work_item_revived", task.TaskNo, map[string]any{
-				"work_item_no": itemNo, "from": item.Status, "to": "in_progress",
+				"work_item_no": itemNo, "from": item.Status, "to": workitem.StatusInProgress,
 			})
 			log.Printf("evolve %s: work item %s revived (%s → in_progress)", task.TaskNo, itemNo, item.Status)
 		}

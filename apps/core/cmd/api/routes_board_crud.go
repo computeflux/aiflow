@@ -156,11 +156,24 @@ func registerBoardCrudRoutes(
 			CoverColor  *string    `json:"cover_color"`
 			Checklist   *string    `json:"checklist"`
 			DependsOn   *string    `json:"depends_on"` // 显式前置卡（JSON 数组/逗号分隔），未合入主分支前不可开始
-			Status      *string    `json:"status"`     // S9：todo / ready_for_evolve（交给工作流）/ done
+			Status      *string    `json:"status"`     // S9：todo / ready_for_evolve（交给 AI）/ done
+			Handling    *string    `json:"handling"`   // ai（交给 AI，默认）| manual（人工处理，不入队）
 		}
 		if err := ctx.ShouldBindJSON(&input); err != nil {
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
+		}
+		if input.Handling != nil {
+			h := strings.TrimSpace(*input.Handling)
+			if h != "" && h != "ai" && h != "manual" {
+				ctx.JSON(http.StatusBadRequest, gin.H{"error": "handling must be ai or manual"})
+				return
+			}
+			if h == "" {
+				input.Handling = nil
+			} else {
+				input.Handling = &h
+			}
 		}
 		// 启动前依赖检查：拖到 In Progress（立即执行）时判断前置是否就绪。
 		// 显式依赖（card.depends_on）→ 确定性判定，前置改动**未合入主分支**即 409；
@@ -175,10 +188,7 @@ func registerBoardCrudRoutes(
 						Where("list_id IN (?)", database.DB.Model(&db.BoardList{}).Select("id").Where("board_id = ?", curList.BoardID)).
 						Find(&boardCards).Error; err == nil {
 						if blockers, reason := workitem.CheckDependenciesWithStore(ctx, workitemStore, deps.llm, boardCards, card); len(blockers) > 0 {
-							actor := authn.UserID(ctx)
-							if strings.TrimSpace(actor) == "" {
-								actor = "board"
-							}
+							actor := authn.ActorOrDefault(ctx, "board")
 							apvStore.Log(ctx, actor, "card_start_blocked", fmt.Sprintf("card-%d", card.ID), map[string]any{
 								"blocked_by": blockers, "reason": reason,
 							})
@@ -194,6 +204,20 @@ func registerBoardCrudRoutes(
 		}
 		// ⚠ GORM 的 Model(&card).Updates(map) 会把新值写回内存结构体 → 判断"是否换列"必须先记住旧值再比较
 		oldListID := card.ListID
+		destChanged := input.ListID != nil && *input.ListID != oldListID
+		var destList db.BoardList
+		if destChanged {
+			_ = database.DB.WithContext(ctx).First(&destList, *input.ListID).Error
+		}
+		// manual = 人工处理：跳过 HandOffCard（不建/不入队工作项），由人推进。
+		// 已关联真实工作项的卡不允许直接转人工（否则两边状态会打架），先「收回候选」。
+		manual := (input.Handling != nil && *input.Handling == "manual") ||
+			(input.Handling == nil && card.Handling == "manual")
+		if manual && destChanged && (destList.Name == "Todo" || destList.Name == "In Progress") &&
+			card.WorkItemNo != "" && !workitem.IsCardRef(card.WorkItemNo) {
+			ctx.JSON(http.StatusConflict, gin.H{"error": "该卡已关联执行中的工作项，请先「收回候选」再改为人工处理"})
+			return
+		}
 		updates := map[string]any{"updated_at": time.Now()}
 		if input.Title != nil {
 			updates["title"] = *input.Title
@@ -231,6 +255,20 @@ func registerBoardCrudRoutes(
 		if input.DependsOn != nil {
 			updates["depends_on"] = *input.DependsOn
 		}
+		if input.Handling != nil {
+			updates["handling"] = *input.Handling
+		}
+		// 人工处理：状态跟着列走（不依赖工作项镜像）；显式 status 优先。
+		if manual && destChanged {
+			switch destList.Name {
+			case "Todo", "Backlog":
+				updates["status"] = "todo"
+			case "In Progress":
+				updates["status"] = "in_progress"
+			case "Done":
+				updates["status"] = "done"
+			}
+		}
 		if input.Status != nil {
 			updates["status"] = *input.Status
 		}
@@ -251,36 +289,33 @@ func registerBoardCrudRoutes(
 			}
 		}
 		// S9 看板为核心（2026-10-28 列语义对齐）：列 = 对工作流下的命令
-		//   - 拖到 **Todo**（待执行）= 交给工作流：建/重开工作项 → queued，等调度器领取；
-		//   - 拖到 **In Progress**（执行中）= 立即执行：入队 + 立即领取（容量满则留在 Todo）；
+		//   - 拖到 **Todo**（待执行）= 交给 AI：建/重开工作项 → queued，等调度器领取；
+		//   - 拖到 **In Progress**（执行中）= 立即交给 AI 执行：入队 + 立即领取（容量满则留在 Todo）；
+		//   - handling=manual 时不入队（人工处理），状态由上面的列映射写入；
 		//   - Backlog / Done 由 syncCardColumnToWorkItem 翻译；Review 由流水线自动进入。
-		if input.ListID != nil && *input.ListID != oldListID {
-			var destList db.BoardList
-			if database.DB.WithContext(ctx).First(&destList, *input.ListID).Error == nil &&
-				(destList.Name == "Todo" || destList.Name == "In Progress") {
-				no, hoErr := workitem.HandOffCard(ctx, workitemStore, workitem.DefaultWeights(), &card)
-				if hoErr != nil {
-					log.Printf("WARN: card %d hand-off (%s) → work item: %v", id, destList.Name, hoErr)
-				} else {
-					targetNo := no
-					if targetNo == "" && card.WorkItemNo != "" && !workitem.IsCardRef(card.WorkItemNo) {
-						targetNo = card.WorkItemNo // 已在流水线（queued）→ 直接领取
-					}
-					if targetNo != "" {
-						log.Printf("card %d handed off to workflow via %s: work item %s", id, destList.Name, targetNo)
-						if destList.Name == "In Progress" {
-							// 仅 queued 可领取；in_progress 已是在执行，跳过（不报错）
-							var it db.WorkItem
-							if err := database.DB.WithContext(ctx).Where("no = ?", targetNo).First(&it).Error; err == nil && it.Status == workitem.StatusQueued {
-								if _, perr := workitem.PickItem(ctx, workitemStore, targetNo); perr != nil {
-									log.Printf("card %d 立即执行未成功（并发满，等调度器）：%v", id, perr)
-								}
+		if destChanged && !manual && (destList.Name == "Todo" || destList.Name == "In Progress") {
+			no, hoErr := workitem.HandOffCard(ctx, workitemStore, workitem.DefaultWeights(), &card)
+			if hoErr != nil {
+				log.Printf("WARN: card %d hand-off (%s) → work item: %v", id, destList.Name, hoErr)
+			} else {
+				targetNo := no
+				if targetNo == "" && card.WorkItemNo != "" && !workitem.IsCardRef(card.WorkItemNo) {
+					targetNo = card.WorkItemNo // 已在流水线（queued）→ 直接领取
+				}
+				if targetNo != "" {
+					log.Printf("card %d handed off to workflow via %s: work item %s", id, destList.Name, targetNo)
+					if destList.Name == "In Progress" {
+						// 仅 queued 可领取；in_progress 已是在执行，跳过（不报错）
+						var it db.WorkItem
+						if err := database.DB.WithContext(ctx).Where("no = ?", targetNo).First(&it).Error; err == nil && it.Status == workitem.StatusQueued {
+							if _, perr := workitem.PickItem(ctx, workitemStore, targetNo); perr != nil {
+								log.Printf("card %d 立即执行未成功（并发满，等调度器）：%v", id, perr)
 							}
 						}
-						// 即时反馈：状态 + 列对齐到新工作项状态（不等 5min 镜像轮）
-						if sErr := workitem.SyncOneCardStatus(ctx, workitemStore, card.ID, targetNo); sErr != nil {
-							log.Printf("WARN: card %d immediate status sync: %v", id, sErr)
-						}
+					}
+					// 即时反馈：状态 + 列对齐到新工作项状态（不等 5min 镜像轮）
+					if sErr := workitem.SyncOneCardStatus(ctx, workitemStore, card.ID, targetNo); sErr != nil {
+						log.Printf("WARN: card %d immediate status sync: %v", id, sErr)
 					}
 				}
 			}
