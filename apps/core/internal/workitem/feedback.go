@@ -78,7 +78,7 @@ func Feedback(ctx context.Context, store *Store, w ScoreWeights, nt notify.Notif
 				continue // 未补齐到 shipped → 下轮再试（不写 shipped 侧效应）
 			}
 			backfillErrorLogs(ctx, store, &item)
-			backfillCard(ctx, store, &item, StatusShipped) // 关联看板卡 → done（§7.6 看板回流）
+			syncCardAfterItemTransition(ctx, store, &item) // 关联看板卡：状态+列对齐（定列见 CardLane）
 			res.Shipped++
 
 		case db.EvolveTaskApproving:
@@ -108,7 +108,7 @@ func Feedback(ctx context.Context, store *Store, w ScoreWeights, nt notify.Notif
 				to := requeueAtP0(ctx, store, &item, w, nt)
 				logTransition(ctx, store, &item, from, to, task.Status)
 				if to == StatusRejected {
-					backfillCard(ctx, store, &item, StatusRejected) // 关联看板卡 → todo（Backlog，可重新 hand-off）
+					syncCardAfterItemTransition(ctx, store, &item) // 关联看板卡 → todo/Backlog（可重新 hand-off）
 				}
 			} else {
 				if err := store.UpdateStatus(ctx, item.No, StatusRejected); err != nil {
@@ -116,7 +116,7 @@ func Feedback(ctx context.Context, store *Store, w ScoreWeights, nt notify.Notif
 					continue
 				}
 				logTransition(ctx, store, &item, from, StatusRejected, task.Status)
-				backfillCard(ctx, store, &item, StatusRejected) // 关联看板卡 → todo（Backlog，可重新 hand-off）
+				syncCardAfterItemTransition(ctx, store, &item) // 关联看板卡 → todo/Backlog（可重新 hand-off）
 			}
 			res.Rejected++
 
@@ -132,7 +132,7 @@ func Feedback(ctx context.Context, store *Store, w ScoreWeights, nt notify.Notif
 				continue
 			}
 			logTransition(ctx, store, &item, from, StatusRejected, task.Status)
-			backfillCard(ctx, store, &item, StatusRejected) // 关联看板卡 → todo（Backlog，可重新 hand-off）
+			syncCardAfterItemTransition(ctx, store, &item) // 关联看板卡 → todo/Backlog（可重新 hand-off）
 			res.Rejected++
 
 		case db.EvolveTaskFailed:
@@ -161,25 +161,17 @@ func Feedback(ctx context.Context, store *Store, w ScoreWeights, nt notify.Notif
 	return res, nil
 }
 
-// backfillCard 工作项终结 → 回填关联看板卡状态（§7.6 看板回流闭环）：
-// shipped → done（任务完成）；rejected → todo（Backlog，可重新 hand-off 重跑）。
-// 仅当工作项关联了卡（card_id 非空）。写失败不阻断（卡状态是次要留痕，工作项状态与 audit_logs 才是权威）。
-func backfillCard(ctx context.Context, store *Store, item *db.WorkItem, toStatus string) {
+// syncCardAfterItemTransition 工作项状态迁移后把关联看板卡的状态**与所在列**对齐到工作项
+// （§7.6 看板回流闭环）。走 SyncOneCardStatus（定列口径 CardLane）而不是只写 status：
+// shipped 但 merge_commit 为空（合并冲突 / 合入暂停 / 待人工 PR）时卡必须停在 Review——
+// 「没有合并提交就不能进 Done」是红线（card_status.go CardLane）；旧 backfillCard 在 ship
+// 当轮就写 done，会和每轮镜像互相打脸（done ↔ in_review 抖动）。
+// 写失败不阻断流水线：卡状态是派生镜像，工作项迁移与 audit_logs 才是权威。
+func syncCardAfterItemTransition(ctx context.Context, store *Store, item *db.WorkItem) {
 	if item.CardID == nil || *item.CardID == 0 {
 		return
 	}
-	var cardStatus string
-	switch toStatus {
-	case StatusShipped:
-		cardStatus = "done"
-	case StatusRejected:
-		cardStatus = "todo"
-	default:
-		return // 非终结态（in_review/expired 等）不回填卡
-	}
-	_ = store.database.WithContext(ctx).Model(&db.BoardCard{}).
-		Where("id = ?", *item.CardID).
-		Updates(map[string]any{"status": cardStatus, "updated_at": time.Now()})
+	_ = SyncOneCardStatus(ctx, store, uint(*item.CardID), item.No)
 }
 
 // maxRollbackRequeues：回滚 Bug 重修入队次数上限。超限 → rejected：
