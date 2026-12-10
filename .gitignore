@@ -55,7 +55,33 @@ apps/tee-node-monitor/
 apps/web3auth/
 
 # S1 进化链运行时产物（evolve worktree / audit 报告）
-cache/
+# ⚠️ 前导 / = 只匹配仓库根下的顶层 cache/（S1 evolve worktree / audit 报告都在这里）。
+# 写成 cache/ 会连带忽略任意层级名为 cache 的目录（如 apps/*/node_modules/.cache、构建期
+# wasm/cache），造成「文件莫名进不了 git」；需要覆盖子树请显式写全路径。
+/cache/
+
+# Web3Auth + 余额迁移的运行时产物与 secrets（NEVER commit；模板只允许 *.example.*）。
+# ⚠️ 迁移脚本的产物根默认在 apps/tee-node/cache/migration/（见 export_snapshot.sh），那里的
+# 快照明文与归档由子仓库 apps/tee-node/.gitignore 挡；下面这组是**主仓库侧**的兜底：运维显式
+# 传 SNAPSHOT_DIR 把产物落到主仓库工作树（如仓库根 cache/migration/、deploy/ 下）时，子仓库的
+# 规则不参与主仓库的 git add，只有这里能挡住含 PII 的明文快照与加密归档。
+# 快照产物根目录：默认取仓库根下的 cache/migration/<RUN_ID>/（上面的 /cache/ 已覆盖）。
+# 显式传 SNAPSHOT_DIR 指到别处时，按目录特征匹配，不靠路径前缀：
+#   raw/         —— 明文数据集 JSONL（users / refresh_tokens / balances ...）
+#   import.sql   —— 导入语句（内联全部 PII 明文）；import.log —— mysql 回显（含冲突数）
+# ⚠️ import.sql / import.log 是**固定文件名**，必须逐段写：gitignore 的 * 不跨 /，写成
+# **/*.import.sql 要求文件名字面含 ".import.sql"，真实产物 import.sql 一条也匹配不上。
+cache/migration/
+**/migration/**/raw/
+**/migration/**/import.sql
+**/migration/**/import.log
+**/migration/**/audit_*.sql
+# secrets：加密归档、真实 mapping、gpg 口令文件（模板只允许 *.example.*）
+*.tar.gz.gpg
+**/mapping*.json
+!**/mapping.example.json
+**/*passphrase*
+!**/*passphrase*.example*
 
 # Cache
 .pytest_cache/

@@ -288,8 +288,9 @@ func (c *piWeb) sendSteer(ctx context.Context, sessionID, message string) (strin
 }
 
 // createSession 新建会话（完整提示词 + cwd + provider/model + 工具预设），返回 session ID。
-// toolPreset 是 pi-web 的预设名（full/default/...），由 pi-web 展开成工具数组；
-// 非空时显式生效（扩展工具仍由 pi-web 自动追加），避免默认值漂移。
+// toolPreset 是预设名（full/default/...），在这里展开成内置工具名数组后随请求下发
+// （见 pi_tools.go 的 piPresetTools）；预设 none 展开为空数组 → 不带该字段。扩展工具
+// 仍由 pi-web 自动追加，adapter 只负责内置工具部分。
 func (c *piWeb) createSession(ctx context.Context, cwd, message, provider, model, toolPreset string) (string, error) {
 	payload := map[string]any{
 		"cwd":      cwd,
@@ -298,8 +299,10 @@ func (c *piWeb) createSession(ctx context.Context, cwd, message, provider, model
 		"provider": provider,
 		"modelId":  model,
 	}
-	if toolPreset != "" {
-		payload["toolPreset"] = toolPreset
+	// 预设名在这里展开成内置工具名数组后下发（pi-web 的 set_tools RPC 分支只认
+	// toolNames；见 pi_tools.go 的 piPresetTools）。空数组（预设 none）不下发。
+	if toolNames := coderSessionToolNames(toolPreset); len(toolNames) > 0 {
+		payload["toolNames"] = toolNames
 	}
 	body, err := c.post(ctx, "/api/agent/new", payload)
 	if err != nil {
@@ -317,12 +320,13 @@ func (c *piWeb) createSession(ctx context.Context, cwd, message, provider, model
 
 // setTools 在已有会话上按预设名应用工具集（POST /api/agent/:id {"type":"set_tools"}）。
 // 返回生效的会话 ID：会话被重建（Chat-only 边界）时 pi-web 会返回新 ID。
-// 注意：agent 正在流式输出时 pi-web 会拒绝（Cannot change tools while the session
-// is running）——调用方按「尽力而为」处理，不要把本轮 coder 判失败。
+// agent 正在流式输出时 pi-web 会拒绝（Cannot change tools while the session is running）；
+// 会话文件还不存在（driver 预生成的 id 在 pi-web 里尚未创建）时返回 "Session not found"。
+// 调用方据此区分「会话已存在但对齐失败」（必须修）与「会话尚不存在」（交给新建路径）。
 func (c *piWeb) setTools(ctx context.Context, sessionID, toolPreset string) (string, error) {
 	body, err := c.post(ctx, "/api/agent/"+url.PathEscape(sessionID), map[string]any{
-		"type":       "set_tools",
-		"toolPreset": toolPreset,
+		"type":      "set_tools",
+		"toolNames": coderSessionToolNames(toolPreset),
 	})
 	if err != nil {
 		return sessionID, err

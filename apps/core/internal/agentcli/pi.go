@@ -202,56 +202,78 @@ func (p *protoIO) submit(ctx context.Context, client *piWeb, env PiEnv, input Fi
 			// pi-web agent 进程 cwd 不可控（实测沿宿主仓库写盘）→ 不能盲等，必须 fail-fast。
 			return "", p.fail("feedback %q already queued in session %s (agent busy?)", tail(cont, 120), input.SessionID)
 		}
-		// 显式对齐工具集（尽力而为）：老会话可能创建于 defaultTools 之前，
-		// 或用的是旧的 default 预设；失败（如 agent 仍在收尾）不阻塞本轮。
+		// 显式对齐工具集：老会话可能创建于 coder 带工具预设之前，或停在旧的 default
+		// 预设上（缺 grep/find/ls 就会只读空转）。这里必须真的把工具集对齐成功：对齐失败时
+		// 本轮消息仍会被 followUp 投递，agent 就在工具集没对齐的状态下跑完整轮，无人值守链路里
+		// 等于白烧一轮模型。所以对齐失败直接失败返回，让 driver 重跑或降级新建会话；新建时
+		// 工具集由 createSession 用同一份预设展开，两条路径口径一致。
 		toolPreset := LoadCoderToolPreset(p.stderr)
 		target := input.SessionID
-		if id, terr := client.setTools(ctx, target, toolPreset); terr != nil {
-			p.logf("set_tools failed (%v), continuing with existing tools", terr)
-		} else if id != target {
-			p.logf("set_tools recreated session %s → %s", target, id)
-			target = id
+		// set_tools 前置检查在 pi-web 里只认「会话文件已存在」；driver 预生成的 id 在会话文件
+		// 落盘前会返回 404 "Session not found"。这种会话尚未创建 → 交给下面的新建路径（新建时
+		// 用同一份预设展开工具集），不在此处判失败。其余失败（agent 正在流式输出、会话被重建
+		// 失败等）说明工具集没对齐：继续 followUp 会让 agent 带着坏工具集跑完整轮，直接失败返回。
+		id, terr := client.setTools(ctx, target, toolPreset)
+		switch {
+		case terr == nil:
+			if id != target {
+				p.logf("set_tools recreated session %s → %s", target, id)
+				target = id
+			}
+		case strings.Contains(terr.Error(), "Session not found"):
+			p.logf("session %s not created in pi-web yet, creating new...", input.SessionID)
+			return p.createNewSession(ctx, client, env, input, full)
+		default:
+			return "", p.fail("align tools on session %s (preset=%s, tools=%v): %s",
+				target, toolPreset, coderSessionToolNames(toolPreset), tail(terr.Error(), 300))
 		}
 		// streamingBehavior=followUp：agent 还在跑时消息排队（不拒绝），跑完自动处理。
 		body, err := client.sendFollowUp(ctx, target, cont)
 		if err != nil {
 			p.logf("followUp request failed (%v), creating new session...", err)
-		} else {
-			for i := 0; strings.Contains(body, "already processing") && i < piFollowUpRetries; i++ {
-				p.logf("agent still processing, retrying in 15s...")
-				select {
-				case <-ctx.Done():
-					return "", p.fail("pi-web agent timeout after %ds (session=%s)", env.TimeoutSec, input.SessionID)
-				case <-time.After(15 * time.Second):
-				}
-				if body, err = client.sendFollowUp(ctx, input.SessionID, cont); err != nil {
-					break
-				}
-			}
-			// agent 持续在处理（5 分钟仍未排队）→ 反馈实际已入队，直接等这一轮跑完，不新建会话
-			// （新建会丢上下文且同一个任务出现两个 pi-web 会话）。
-			if err == nil && strings.Contains(body, "already processing") {
-				p.logf("agent still processing after retries, keeping session %s", input.SessionID)
-				return input.SessionID, nil
-			}
-			// session 不存在（driver 预生成的 id 在 pi-web 里还没创建）→ 回退新建（完整提示词）。
-			if err == nil && !strings.Contains(body, "Session not found") {
-				if id := sessionIDFromBody(body, input.SessionID); id != "" {
-					return id, nil
-				}
-			}
-			p.logf("session %s not found in pi-web, creating new...", input.SessionID)
+			return p.createNewSession(ctx, client, env, input, full)
 		}
+		for i := 0; strings.Contains(body, "already processing") && i < piFollowUpRetries; i++ {
+			p.logf("agent still processing, retrying in 15s...")
+			select {
+			case <-ctx.Done():
+				return "", p.fail("pi-web agent timeout after %ds (session=%s)", env.TimeoutSec, input.SessionID)
+			case <-time.After(15 * time.Second):
+			}
+			if body, err = client.sendFollowUp(ctx, target, cont); err != nil {
+				break
+			}
+		}
+		// agent 持续在处理（5 分钟仍未排队）→ 反馈实际已入队，直接等这一轮跑完，不新建会话
+		// （新建会丢上下文且同一个任务出现两个 pi-web 会话）。
+		if err == nil && strings.Contains(body, "already processing") {
+			p.logf("agent still processing after retries, keeping session %s", input.SessionID)
+			return input.SessionID, nil
+		}
+		// session 不存在（driver 预生成的 id 在 pi-web 里还没创建）→ 回退新建（完整提示词）。
+		if err == nil && !strings.Contains(body, "Session not found") {
+			if id := sessionIDFromBody(body, input.SessionID); id != "" {
+				return id, nil
+			}
+		}
+		p.logf("session %s not found in pi-web, creating new...", input.SessionID)
 	}
 
-	sessionID, err := client.createSession(ctx, env.hostCwd(input.Workdir), full, env.Provider, env.Model,
-		LoadCoderToolPreset(p.stderr))
+	return p.createNewSession(ctx, client, env, input, full)
+}
+
+// createNewSession 新建 coder 会话：完整提示词 + 本次预设展开出的内置工具名数组。
+// 新建与续接（setTools）两条路径都经 coderSessionToolNames 展开，工具集口径一致。
+func (p *protoIO) createNewSession(ctx context.Context, client *piWeb, env PiEnv, input FixInput, prompt string) (string, error) {
+	toolPreset := LoadCoderToolPreset(p.stderr)
+	p.logf("creating pi-web session (cwd=%s, preset=%s, tools=%v)",
+		env.hostCwd(input.Workdir), toolPreset, coderSessionToolNames(toolPreset))
+	sessionID, err := client.createSession(ctx, env.hostCwd(input.Workdir), prompt, env.Provider, env.Model, toolPreset)
 	if err != nil {
 		// 错误文本已含上下文（如 "pi-web API returned error: {...}" / 网络错误）
 		return "", p.fail("%s", tail(err.Error(), 500))
 	}
 	return sessionID, nil
-}
 
 // waitForAgent 等待 agent 完成。
 //
