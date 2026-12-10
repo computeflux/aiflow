@@ -203,16 +203,15 @@ func (p *protoIO) submit(ctx context.Context, client *piWeb, env PiEnv, input Fi
 			return "", p.fail("feedback %q already queued in session %s (agent busy?)", tail(cont, 120), input.SessionID)
 		}
 		// 显式对齐工具集：老会话可能创建于 coder 带工具预设之前，或停在旧的 default
-		// 预设上（缺 grep/find/ls 就会只读空转）。这里必须真的把工具集对齐成功：对齐失败时
-		// 本轮消息仍会被 followUp 投递，agent 就在工具集没对齐的状态下跑完整轮，无人值守链路里
-		// 等于白烧一轮模型。所以对齐失败直接失败返回，让 driver 重跑或降级新建会话；新建时
-		// 工具集由 createSession 用同一份预设展开，两条路径口径一致。
+		// 显式对齐工具集：老会话可能创建于 coder 带工具预设之前，或停在旧的 default
+		// 预设上（缺 grep/find/ls 就会只读空转）。对齐失败不阻断本轮续接：
+		//   - Session not found（driver 预生成 id、会话文件未落盘）→ 不在此处新建，
+		//     先由 followUp 探测；followUp 仍报 Session not found 才回退新建（回退路径唯一，
+		//     避免同一任务出现两个会话）。
+		//   - 其余失败（agent 正在流式输出等）→ 照常发 followUp（消息会排队），
+		//     工具集由下一轮 set_tools 再对齐。
 		toolPreset := LoadCoderToolPreset(p.stderr)
 		target := input.SessionID
-		// set_tools 前置检查在 pi-web 里只认「会话文件已存在」；driver 预生成的 id 在会话文件
-		// 落盘前会返回 404 "Session not found"。这种会话尚未创建 → 交给下面的新建路径（新建时
-		// 用同一份预设展开工具集），不在此处判失败。其余失败（agent 正在流式输出、会话被重建
-		// 失败等）说明工具集没对齐：继续 followUp 会让 agent 带着坏工具集跑完整轮，直接失败返回。
 		id, terr := client.setTools(ctx, target, toolPreset)
 		switch {
 		case terr == nil:
@@ -221,11 +220,9 @@ func (p *protoIO) submit(ctx context.Context, client *piWeb, env PiEnv, input Fi
 				target = id
 			}
 		case strings.Contains(terr.Error(), "Session not found"):
-			p.logf("session %s not created in pi-web yet, creating new...", input.SessionID)
-			return p.createNewSession(ctx, client, env, input, full)
+			p.logf("session %s not created in pi-web yet, probing via followUp...", target)
 		default:
-			return "", p.fail("align tools on session %s (preset=%s, tools=%v): %s",
-				target, toolPreset, coderSessionToolNames(toolPreset), tail(terr.Error(), 300))
+			p.logf("align tools on session %s failed (%s), continuing with followUp...", target, tail(terr.Error(), 200))
 		}
 		// streamingBehavior=followUp：agent 还在跑时消息排队（不拒绝），跑完自动处理。
 		body, err := client.sendFollowUp(ctx, target, cont)
@@ -263,17 +260,18 @@ func (p *protoIO) submit(ctx context.Context, client *piWeb, env PiEnv, input Fi
 }
 
 // createNewSession 新建 coder 会话：完整提示词 + 本次预设展开出的内置工具名数组。
-// 新建与续接（setTools）两条路径都经 coderSessionToolNames 展开，工具集口径一致。
+// 新建与续接（setTools）两条路径都经 ExpandToolPreset 展开，工具集口径一致。
 func (p *protoIO) createNewSession(ctx context.Context, client *piWeb, env PiEnv, input FixInput, prompt string) (string, error) {
 	toolPreset := LoadCoderToolPreset(p.stderr)
 	p.logf("creating pi-web session (cwd=%s, preset=%s, tools=%v)",
-		env.hostCwd(input.Workdir), toolPreset, coderSessionToolNames(toolPreset))
+		env.hostCwd(input.Workdir), toolPreset, ExpandToolPreset(toolPreset))
 	sessionID, err := client.createSession(ctx, env.hostCwd(input.Workdir), prompt, env.Provider, env.Model, toolPreset)
 	if err != nil {
 		// 错误文本已含上下文（如 "pi-web API returned error: {...}" / 网络错误）
 		return "", p.fail("%s", tail(err.Error(), 500))
 	}
 	return sessionID, nil
+}
 
 // waitForAgent 等待 agent 完成。
 //
