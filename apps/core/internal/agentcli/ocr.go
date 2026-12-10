@@ -23,9 +23,9 @@ type OCREnv struct {
 	Bin         string // OCR_BIN（默认 $HOME/.npm-global/bin/ocr，再兜底 PATH）
 	Provider    string // OCR_PROVIDER（必填：确定性运行，缺省快速失败而非交互式提示）
 	Model       string // OCR_MODEL（可选）
-	Concurrency int    // OCR_CONCURRENCY（默认 2：降低 LLM 并发压力）
+	Concurrency int    // OCR_CONCURRENCY（默认 2；实际按改动文件量放大，见 scaleOCRForVolume）
 	Effort      string // OCR_EFFORT（low|medium|high，空 = ocr 默认 medium）
-	TimeoutSec  int    // OCR_TIMEOUT_SEC（默认 3600：并发任务总预算，含 LLM 请求与重试）
+	TimeoutSec  int    // OCR_TIMEOUT_SEC（默认 3600：跨仓库共享总预算；实际按改动文件量放大，见 scaleOCRForVolume）
 	LLMTimeout  int    // OCR_LLM_TIMEOUT（默认 1800：单请求 LLM 超时，秒）
 }
 
@@ -92,9 +92,7 @@ func RunOCR(in io.Reader, stdout, stderr io.Writer) error {
 	if timeout <= 0 {
 		timeout = 3600
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
-	defer cancel()
+	env.TimeoutSec = timeout
 
 	// 主仓库 + 每个子仓库（嵌套 worktree）分别评审：子仓库是独立 git 仓库，主仓库
 	// git 看不到其内部改动（gitlink），必须进子仓库 worktree 单独跑 ocr，否则
@@ -108,6 +106,18 @@ func RunOCR(in io.Reader, stdout, stderr io.Writer) error {
 	for _, sr := range SubRepoDirs(input.Workdir) {
 		targets = append(targets, repoTarget{dir: filepath.Join(input.Workdir, sr), prefix: sr + "/"})
 	}
+
+	// 按改动文件量放大并发与总预算。必须在 ctx 创建前：总预算就是 ctx 的寿命，
+	// 而 ctx 跨所有仓库共享——旧口径 3600s 平摊到多子仓库大 diff 任务必然烧满失败
+	// （2026-12-10 实测：10 子仓库任务 reviewer 反复超时/失败）。
+	files := diffFileCount(input.Diff)
+	scale := applyOCRSettings(&env, input.Settings)
+	timeout = scaleOCRForVolume(&env, files, len(targets), scale)
+	p.logf("review volume: files=%d repos=%d → concurrency=%d timeout=%ds",
+		files, len(targets), env.Concurrency, timeout)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	defer cancel()
 
 	// 生成产物（锁文件 / 构建输出 / ABI 绑定 / .env 等）不送审：
 	// 内置默认表 + apps/<app>/.aiflow 的 review_ignore（路径由 driver 经 OCR_EXCLUDE 传入）。
@@ -260,6 +270,118 @@ func normalizeOCRProvider(logw io.Writer) {
 			os.Getenv("OCR_MODEL"), p.Model, p.Name)
 		_ = os.Setenv("OCR_MODEL", p.Model)
 	}
+}
+
+// reviewer 放大口径默认值（2026-12-10）：2 并发 + 3600s 总预算是按「单仓库小 diff」定的；
+// 多子仓库 + 几十上百文件的任务在旧口径下必然烧满共享总预算（11 个仓库平摊 1 小时）。
+// 包级 var 便于测试注入；运行期由 board UI 配置（reviewer_settings 表）经 applyOCRSettings 覆盖。
+var (
+	ocrFilesPerConcStep = 10       // 每 10 个改动文件 +1 并发
+	ocrMaxConcurrency   = 8        // 并发上限：再大 LLM 侧排队/限流反而更慢
+	ocrSecPerFile       = 90       // 每个改动文件追加的总预算秒数
+	ocrSecPerRepo       = 300      // 每个额外仓库的固定开销（会话启动/上下文装载）
+	ocrMaxTimeoutSec    = 4 * 3600 // 总预算上限（外侧 exec 超时 42000s 兜得住）
+)
+
+// ocrScaleParams 放大口径（UI 可配；见 applyOCRSettings）。
+type ocrScaleParams struct {
+	FilesPerStep   int // 每 N 个改动文件 +1 并发
+	MaxConcurrency int // 并发上限
+	SecPerFile     int // 每个改动文件追加的总预算秒数
+	SecPerRepo     int // 每个额外仓库的固定开销
+	MaxTimeoutSec  int // 总预算上限
+}
+
+func defaultOCRScaleParams() ocrScaleParams {
+	return ocrScaleParams{
+		FilesPerStep: ocrFilesPerConcStep, MaxConcurrency: ocrMaxConcurrency,
+		SecPerFile: ocrSecPerFile, SecPerRepo: ocrSecPerRepo, MaxTimeoutSec: ocrMaxTimeoutSec,
+	}
+}
+
+// applyOCRSettings 把 UI 下发的参数（reviewer_settings 表，driver 经 input 送来）覆盖到 env
+// 与放大口径，返回生效的放大口径。s == nil（driver 未下发）= 全代码默认；
+// 字段 0 = 不覆盖（effort 空 = 不覆盖）。scale_sec_per_* 允许有意设 0，故用 >=0 判定
+// （与其余字段「0=不覆盖」口径不同，见 db.ReviewerSettings 注释）。
+// ⚠️ 因此 producer 必须下发**全字段**：JSON 缺字段会解码成 0，scale_sec_per_* 会被当成
+// 「有意设 0」。现有唯一 producer 是 evolve-driver（从 reviewer_settings 行整行读出），
+// 行内永远有值（默认 300），不存在缺字段歧义；新增 producer 时必须发全字段。
+func applyOCRSettings(env *OCREnv, s *OCRSettings) ocrScaleParams {
+	p := defaultOCRScaleParams()
+	if s == nil {
+		return p
+	}
+	if s.Concurrency > 0 {
+		env.Concurrency = s.Concurrency
+	}
+	if s.TimeoutSec > 0 {
+		env.TimeoutSec = s.TimeoutSec
+	}
+	if s.LLMTimeoutSec > 0 {
+		env.LLMTimeout = s.LLMTimeoutSec
+	}
+	if e := strings.TrimSpace(s.Effort); e != "" {
+		env.Effort = e
+	}
+	if s.ScaleFilesPerStep > 0 {
+		p.FilesPerStep = s.ScaleFilesPerStep
+	}
+	if s.ScaleMaxConcurrency > 0 {
+		p.MaxConcurrency = s.ScaleMaxConcurrency
+	}
+	if s.ScaleSecPerFile > 0 {
+		p.SecPerFile = s.ScaleSecPerFile
+	}
+	if s.ScaleSecPerRepo >= 0 {
+		p.SecPerRepo = s.ScaleSecPerRepo
+	}
+	if s.ScaleMaxTimeoutSec > 0 {
+		p.MaxTimeoutSec = s.ScaleMaxTimeoutSec
+	}
+	return p
+}
+
+// scaleOCRForVolume 按改动文件数与仓库数放大并发与总超时预算（原地改 env.Concurrency /
+// env.TimeoutSec），返回放大后的总预算秒数。files<=0（空 diff，正常不会进 reviewer）不放大。
+func scaleOCRForVolume(env *OCREnv, files, repos int, p ocrScaleParams) int {
+	if p.FilesPerStep <= 0 {
+		p.FilesPerStep = ocrFilesPerConcStep
+	}
+	if p.MaxConcurrency <= 0 {
+		p.MaxConcurrency = ocrMaxConcurrency
+	}
+	if p.MaxTimeoutSec <= 0 {
+		p.MaxTimeoutSec = ocrMaxTimeoutSec
+	}
+	if files <= 0 {
+		return env.TimeoutSec
+	}
+	if c := env.Concurrency + files/p.FilesPerStep; c > p.MaxConcurrency {
+		env.Concurrency = p.MaxConcurrency
+	} else {
+		env.Concurrency = c
+	}
+	t := env.TimeoutSec + files*p.SecPerFile
+	if repos > 1 {
+		t += (repos - 1) * p.SecPerRepo
+	}
+	if t > p.MaxTimeoutSec {
+		t = p.MaxTimeoutSec
+	}
+	env.TimeoutSec = t
+	return t
+}
+
+// diffFileCount 数 diff 里的文件头（行首 diff --git a/... b/...）：未跟踪新文件经
+// git diff --no-index 也带同样的头，故一份 diff 即全部改动文件数（hunk 正文里的同名字符串不算）。
+func diffFileCount(diff string) int {
+	n := 0
+	for _, line := range strings.Split(diff, "\n") {
+		if strings.HasPrefix(line, "diff --git ") {
+			n++
+		}
+	}
+	return n
 }
 
 // runOCRRepo 在单个 git 仓库（主仓库或子仓库 worktree）内跑 ocr，返回原始 JSON 输出。

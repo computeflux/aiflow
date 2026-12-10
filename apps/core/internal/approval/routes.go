@@ -26,6 +26,11 @@ func RegisterRoutes(r *gin.Engine, s *Store, mws ...gin.HandlerFunc) {
 	// S8.2 agent 运行时模型：按 agent 名设置/清除模型档案绑定（agents_registry.config.model_profile）。
 	r.GET("/agents/:name/model", s.getAgentModel)
 	r.PUT("/agents/:name/model", s.setAgentModel)
+	// reviewer（ocr）运行时参数（reviewer_settings 表，单行 id=1）：board ops/Agents 页维护，
+	// driver 经 input JSON 下发给 adapter（不走环境变量：adapter 进程 env 是现拼最小集）。
+	// 读取同 /agents 不挂鉴权；写入挂 mws（与 audit-logs 同款）。
+	r.GET("/reviewer-settings", s.getReviewerSettings)
+	r.PUT("/reviewer-settings", append(append([]gin.HandlerFunc{}, mws...), s.setReviewerSettings)...)
 
 	r.GET("/evolve-tasks", s.listEvolveTasks)
 	r.GET("/evolve-tasks/:id", s.getEvolveTask)

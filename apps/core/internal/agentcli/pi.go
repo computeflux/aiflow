@@ -119,6 +119,16 @@ func normalizePiProvider(logw io.Writer) {
 // piFollowUpRetries "already processing" 时的重试次数（每 15s 一次，共 ~5 分钟）。
 var piFollowUpRetries = 20
 
+// piSetToolsRetries set_tools 对齐失败（非 "Session not found"）时的重试次数。
+// 轮次边界 pi-web 会短暂报忙（agent 刚跑完、会话状态还没翻回来 / 正在流式输出），
+// 这是暂态；直接 fail-fast 会让 driver cancel 整个任务、上一轮 coder 产出白费
+// （2026-12-10 卡片 27 实测：轮次刚结束撞上报忙 → 整轮被杀 → 任务 cancelled）。
+// 重试耗尽仍失败才失败返回，保留「不带坏工具集跑整轮」的保证。
+var piSetToolsRetries = 10
+
+// piSetToolsRetryDelay 每次 set_tools 重试的退避间隔（与 followUp 重试口径一致，15s）。
+var piSetToolsRetryDelay = 15 * time.Second
+
 // piReadOnlyNudges 单次 coder 运行内最多发几次只读催促（防刷屏）。
 var piReadOnlyNudges = 2
 
@@ -203,16 +213,19 @@ func (p *protoIO) submit(ctx context.Context, client *piWeb, env PiEnv, input Fi
 			return "", p.fail("feedback %q already queued in session %s (agent busy?)", tail(cont, 120), input.SessionID)
 		}
 		// 显式对齐工具集：老会话可能创建于 coder 带工具预设之前，或停在旧的 default
-		// 显式对齐工具集：老会话可能创建于 coder 带工具预设之前，或停在旧的 default
-		// 预设上（缺 grep/find/ls 就会只读空转）。对齐失败不阻断本轮续接：
-		//   - Session not found（driver 预生成 id、会话文件未落盘）→ 不在此处新建，
-		//     先由 followUp 探测；followUp 仍报 Session not found 才回退新建（回退路径唯一，
-		//     避免同一任务出现两个会话）。
-		//   - 其余失败（agent 正在流式输出等）→ 照常发 followUp（消息会排队），
-		//     工具集由下一轮 set_tools 再对齐。
+		// 预设上（缺 grep/find/ls 就会只读空转）。这里必须真的把工具集对齐成功：对齐失败时
+		// 本轮消息仍会被 followUp 投递，agent 就在工具集没对齐的状态下跑完整轮，无人值守链路里
+		// 等于白烧一轮模型 → 先有界退避重试（alignTools）；新建时工具集由 createSession 用
+		// 同一份预设展开，两条路径口径一致。
+		// set_tools 前置检查在 pi-web 里只认「会话文件已存在」；driver 预生成的 id 在会话文件
+		// 落盘前会返回 404 "Session not found"。这种会话尚未创建 → 不在此处新建，交给下面的
+		// followUp 探测，followUp 仍报 Session not found 才回退新建（回退路径唯一，避免同一任务
+		// 出现两个会话）。其余失败（agent 正在流式输出等暂态报忙）说明工具集没对齐：先有界退避
+		// 重试，重试耗尽仍失败则不阻断本轮续接（照常发 followUp，消息会排队），工具集由下一轮
+		// set_tools 再对齐——比 driver cancel 整轮、上一轮 coder 产出白费更划算。
 		toolPreset := LoadCoderToolPreset(p.stderr)
 		target := input.SessionID
-		id, terr := client.setTools(ctx, target, toolPreset)
+		id, terr := p.alignTools(ctx, client, target, toolPreset)
 		switch {
 		case terr == nil:
 			if id != target {
@@ -257,6 +270,27 @@ func (p *protoIO) submit(ctx context.Context, client *piWeb, env PiEnv, input Fi
 	}
 
 	return p.createNewSession(ctx, client, env, input, full)
+}
+
+// alignTools 在已有会话上对齐工具集：成功返回生效会话 ID；"Session not found" 原样返回
+// （调用方据此回退新建）；其余错误先按 piSetToolsRetries/piSetToolsRetryDelay 有界退避重试，
+// 重试耗尽（或 ctx 取消）才返回最后的错误。
+func (p *protoIO) alignTools(ctx context.Context, client *piWeb, sessionID, toolPreset string) (string, error) {
+	id, err := client.setTools(ctx, sessionID, toolPreset)
+	for i := 0; err != nil && !strings.Contains(err.Error(), "Session not found") && i < piSetToolsRetries; i++ {
+		p.logf("set_tools on session %s failed (%s) → retry %d/%d in %s",
+			sessionID, tail(err.Error(), 200), i+1, piSetToolsRetries, piSetToolsRetryDelay)
+		select {
+		case <-ctx.Done():
+			p.logf("set_tools retry aborted: %v", ctx.Err())
+			return id, err
+		case <-time.After(piSetToolsRetryDelay):
+		}
+		if id, err = client.setTools(ctx, sessionID, toolPreset); err == nil {
+			return id, nil
+		}
+	}
+	return id, err
 }
 
 // createNewSession 新建 coder 会话：完整提示词 + 本次预设展开出的内置工具名数组。

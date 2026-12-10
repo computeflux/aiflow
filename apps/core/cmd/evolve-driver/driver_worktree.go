@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/wetee/ai-workflow/internal/agentcli"
 	"github.com/wetee/ai-workflow/internal/db"
@@ -281,7 +282,10 @@ func (d *driver) sessionWriteTargets(sessionID string) []string {
 // 任务重启（打回重跑 / 启动恢复）时调用：上次运行残留的未提交代码会让 agent 误判"已完成"→ empty diff。
 // 只影响工作区，不碰分支历史（git checkout + clean，不 reset --hard 到别的 commit）。
 // 多仓库：主仓库 + 每个子仓库各自重置。
+// ⚠️ 重置前必须先归档未提交改动（archiveUncommitted）：reset 是破坏性的，
+// 静默抹掉上一轮 coder 的产出会让任务无法恢复（2026-12-10 卡片 27 实测）。
 func (d *driver) resetWorktree(workdir string) {
+	d.archiveUncommitted(workdir)
 	d.resetOneWorktree(workdir)
 	// 子仓库各自重置（嵌套 worktree 在 workdir/apps/<name>）
 	for _, name := range d.subRepos() {
@@ -291,6 +295,33 @@ func (d *driver) resetWorktree(workdir string) {
 		}
 	}
 	log.Printf("evolve: worktree reset to clean state (%s)", workdir)
+}
+
+// archiveUncommitted 把 worktree（主仓库 + 子仓库）里尚未提交的改动导出成 patch 存档，
+// 供 resetWorktree 破坏性清理前留一条退路。存档落在 worktree 的**同级目录**（不进任何
+// git 工作区，因此不会被下一次 git clean 删掉）：<cache>/evolve/<task_no>.discarded-<ts>.patch。
+// 归档失败只告警不阻断：重置仍要继续（否则任务卡在脏工作区上反复空烧轮次）。
+func (d *driver) archiveUncommitted(workdir string) {
+	if workdir == "" || !agentcli.HasChanges(workdir) {
+		return
+	}
+	diff, files := agentcli.CollectChanges(workdir)
+	if strings.TrimSpace(diff) == "" {
+		return
+	}
+	taskNo := filepath.Base(workdir)
+	path := filepath.Join(filepath.Dir(workdir),
+		fmt.Sprintf("%s.discarded-%s.patch", taskNo, time.Now().UTC().Format("20060102-150405")))
+	if err := os.WriteFile(path, []byte(diff), 0o644); err != nil {
+		log.Printf("WARN: 归档 worktree 未提交改动失败（%s）: %v", path, err)
+		return
+	}
+	log.Printf("evolve: worktree 有未提交改动 → 重置前已归档 %d 文件 / %d 字节 → %s", len(files), len(diff), path)
+	if d.store != nil {
+		_ = d.store.Log(d.ctx(), "evolve-driver", "worktree_archived", taskNo, map[string]any{
+			"files": files, "bytes": len(diff), "path": path,
+		})
+	}
 }
 
 // resetOneWorktree 重置单个 git 工作区（主仓库或子仓库）。

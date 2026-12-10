@@ -4,6 +4,8 @@ import {
   listAgents,
   bindAgent,
   setAgentModel,
+  getReviewerSettings,
+  setReviewerSettings,
   listEvolveTasks,
   getEvolveTask,
   listModelProfiles,
@@ -12,14 +14,41 @@ import {
   type EvolveTaskSummary,
   type EvolveTaskDetail,
   type ModelProfile,
+  type ReviewerSettings,
 } from "../api";
 import { useAsync } from "../hooks";
 
 // Agent 管理（S1 进化闭环，docs/plan/S1-进化闭环.md §3.9）
-// 黑白极简：已注册 Agent + 角色绑定（一键切换）+ 进化单列表。
+// 黑白极简：已注册 Agent + 角色绑定（一键切换）+ Reviewer（ocr）运行时参数 + 进化单列表。
 // 可插拔：绑定切到占位 coder（echo 脚本）→ evolve-driver 零改码可跑通 → 切回 pi。
 
 const ROLES = ["coder", "reviewer"] as const;
+
+// Reviewer（ocr）参数字段与边界（与后端 /reviewer-settings 校验一致；客户端仅预检，以后端为准）。
+const RV_NUMBER_FIELDS: { key: keyof ReviewerSettings; label: string; hint: string; min: number; max?: number }[] = [
+  { key: "concurrency", label: "基准并发", hint: "单仓库基准 LLM 并发（1–32）", min: 1, max: 32 },
+  { key: "timeout_sec", label: "基准总预算", hint: "总预算秒数，全部仓库共享（60–86400）", min: 60, max: 86400 },
+  { key: "llm_timeout_sec", label: "单次 LLM 超时", hint: "单次 LLM 请求超时秒数（30–86400）", min: 30, max: 86400 },
+  { key: "scale_files_per_step", label: "扩容步长文件数", hint: "每 +1 并发所需的改动文件数（≥1）", min: 1 },
+  { key: "scale_max_concurrency", label: "并发上限", hint: "弹性并发封顶（1–64）", min: 1, max: 64 },
+  { key: "scale_sec_per_file", label: "每文件预算增补", hint: "每个改动文件追加的预算秒数（≥0）", min: 0 },
+  { key: "scale_sec_per_repo", label: "每仓库预算增补", hint: "每个额外仓库追加的预算秒数（≥0）", min: 0 },
+  { key: "scale_max_timeout_sec", label: "总预算上限", hint: "总预算封顶，须 ≥ 基准总预算且 ≤86400", min: 0, max: 86400 },
+];
+const RV_EFFORT_OPTIONS = [
+  { value: "", label: "默认" },
+  { value: "low", label: "low" },
+  { value: "medium", label: "medium" },
+  { value: "high", label: "high" },
+];
+
+// 后端 settings → 表单草稿（统一字符串；number 输入框以字符串承载，保存时再转数字）。
+function rvToDraft(s: ReviewerSettings): Record<string, string> {
+  const d: Record<string, string> = {};
+  for (const f of RV_NUMBER_FIELDS) d[f.key] = String(s[f.key] ?? "");
+  d.effort = s.effort ?? "";
+  return d;
+}
 
 function fmtTime(v: string | null | undefined): string {
   if (!v) return "—";
@@ -182,12 +211,59 @@ export function Agents() {
     setBindError("");
     try {
       await setAgentModel(agentName, profile);
-      setBindMsg(`${agentName} 模型 → ${profile || "（已清除，回退全局生效模型/env）"}（下轮进化执行生效）`);
+      setBindMsg(`${agentName} 模型 → ${profile || "（已清除，回退默认模型/env）"}（下轮进化执行生效）`);
       await reloadAgents();
     } catch (e) {
       setBindError(e instanceof Error ? e.message : String(e));
     } finally {
       setSettingModel(null);
+    }
+  };
+
+  // Reviewer（ocr）运行时参数：基准 + 弹性扩容（GET/PUT /reviewer-settings），保存即生效。
+  const { data: rvData, loading: rvLoading, error: rvError, setData: setRvData } = useAsync<ReviewerSettings>(() => getReviewerSettings(), []);
+  // 表单只存「用户改过项」，草稿在服务端数据之上实时派生（避免 setState-in-effect）。
+  const [rvEdits, setRvEdits] = useState<Record<string, string>>({});
+  const [savingRv, setSavingRv] = useState(false);
+  const rvDraft: Record<string, string> | null = rvData ? { ...rvToDraft(rvData), ...rvEdits } : null;
+
+  const onSaveRv = async () => {
+    if (!rvDraft) return;
+    setBindMsg("");
+    setBindError("");
+    // 客户端预校验（边界与后端一致，少一次往返；以后端校验为准）
+    for (const f of RV_NUMBER_FIELDS) {
+      const raw = (rvDraft[f.key] ?? "").trim();
+      const n = Number(raw);
+      if (!raw || !Number.isFinite(n) || !Number.isInteger(n)) { setBindError(`「${f.label}」须为整数`); return; }
+      if (n < f.min || (f.max !== undefined && n > f.max)) {
+        setBindError(`「${f.label}」须在 ${f.max !== undefined ? `${f.min}–${f.max}` : `≥${f.min}`} 范围内`);
+        return;
+      }
+    }
+    const effort = rvDraft.effort ?? "";
+    if (!RV_EFFORT_OPTIONS.some((o) => o.value === effort)) { setBindError("「effort 档位」仅可为 默认 / low / medium / high"); return; }
+    if (Number(rvDraft.scale_max_timeout_sec) < Number(rvDraft.timeout_sec)) { setBindError("「总预算上限」不得小于「基准总预算」"); return; }
+    setSavingRv(true);
+    try {
+      const saved = await setReviewerSettings({
+        concurrency: Number(rvDraft.concurrency),
+        timeout_sec: Number(rvDraft.timeout_sec),
+        llm_timeout_sec: Number(rvDraft.llm_timeout_sec),
+        effort,
+        scale_files_per_step: Number(rvDraft.scale_files_per_step),
+        scale_max_concurrency: Number(rvDraft.scale_max_concurrency),
+        scale_sec_per_file: Number(rvDraft.scale_sec_per_file),
+        scale_sec_per_repo: Number(rvDraft.scale_sec_per_repo),
+        scale_max_timeout_sec: Number(rvDraft.scale_max_timeout_sec),
+      });
+      setRvData(saved);
+      setRvEdits({});
+      setBindMsg("Reviewer 参数已保存");
+    } catch (e) {
+      setBindError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSavingRv(false);
     }
   };
 
@@ -346,6 +422,64 @@ export function Agents() {
                 </div>
               );
             })}
+          </div>
+
+          {/* Reviewer（ocr）运行时参数 */}
+          <div className="text-[10px] font-bold uppercase tracking-widest text-(--text-muted) mb-2">Reviewer 参数（ocr）</div>
+          <div className="border border-(--border-default) p-4 mb-6">
+            {rvLoading ? (
+              <div className="flex items-center gap-2 text-xs text-(--text-muted)"><Loader2 className="h-4 w-4 animate-spin" /> 加载参数中…</div>
+            ) : rvDraft ? (
+              <>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-x-4 gap-y-3">
+                  {RV_NUMBER_FIELDS.map((f) => (
+                    <label key={f.key} className="block">
+                      <span className="block text-[10px] text-(--text-muted) mb-1">{f.label}</span>
+                      <input
+                        type="number"
+                        title={f.hint}
+                        value={rvDraft[f.key] ?? ""}
+                        min={f.min}
+                        max={f.max}
+                        onChange={(e) => setRvEdits((d) => ({ ...d, [f.key]: e.target.value }))}
+                        className="w-full text-xs font-mono bg-black/40 border border-(--border-default) px-2 py-1.5 text-white focus:outline-none focus:border-white"
+                      />
+                    </label>
+                  ))}
+                  <label className="block">
+                    <span className="block text-[10px] text-(--text-muted) mb-1">effort 档位</span>
+                    <select
+                      value={rvDraft.effort ?? ""}
+                      onChange={(e) => setRvEdits((d) => ({ ...d, effort: e.target.value }))}
+                      title="ocr effort 档位（默认 = 空，走代码默认值）"
+                      className="w-full text-xs bg-black/40 border border-(--border-default) px-2 py-1.5 text-white focus:outline-none focus:border-white"
+                    >
+                      {RV_EFFORT_OPTIONS.map((o) => (
+                        <option key={o.value || "default"} value={o.value}>{o.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                <div className="flex items-center gap-3 mt-4">
+                  <button
+                    type="button"
+                    disabled={savingRv}
+                    onClick={() => void onSaveRv()}
+                    className="px-3 py-1.5 text-[11px] font-bold bg-white text-black hover:opacity-80 disabled:opacity-40 transition-opacity cursor-pointer"
+                  >
+                    {savingRv ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "保存"}
+                  </button>
+                  <span className="text-[10px] text-(--text-muted)">更新于 {fmtTime(rvData?.updated_at)}</span>
+                </div>
+                <p className="text-[10px] text-(--text-muted) mt-3 leading-relaxed">
+                  实际并发 = min(scale_max_concurrency, concurrency + 改动文件数 ÷ scale_files_per_step)；
+                  总预算 = min(scale_max_timeout_sec, timeout_sec + scale_sec_per_file×改动文件数 + scale_sec_per_repo×(仓库数−1))；
+                  留空/0 的字段按代码默认值处理。
+                </p>
+              </>
+            ) : (
+              <div className="text-xs text-red-400">参数加载失败：{rvError || "未知错误"}</div>
+            )}
           </div>
 
           {/* 进化单 */}
