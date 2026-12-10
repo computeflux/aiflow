@@ -55,6 +55,23 @@ type ReviewInput struct {
 	Workdir   string `json:"workdir"`
 	Base      string `json:"base"`
 	StartUnix int64  `json:"start_unix"` // 本轮评审启动时刻（秒）：适配器据此识别本次产生的 ocr 会话
+	// Settings 是 board UI 维护的 reviewer 运行时参数（reviewer_settings 表，driver 下发）。
+	// nil = 未下发（旧 driver / 无行）→ 全用代码默认。
+	Settings *OCRSettings `json:"settings"`
+}
+
+// OCRSettings reviewer 运行时参数（与 db.ReviewerSettings 同字段同口径）。
+// 放在协议层：driver 构造 input 时直接填，adapter 消费，不经环境变量。
+type OCRSettings struct {
+	Concurrency         int    `json:"concurrency"`
+	TimeoutSec          int    `json:"timeout_sec"`
+	LLMTimeoutSec       int    `json:"llm_timeout_sec"`
+	Effort              string `json:"effort"`
+	ScaleFilesPerStep   int    `json:"scale_files_per_step"`
+	ScaleMaxConcurrency int    `json:"scale_max_concurrency"`
+	ScaleSecPerFile     int    `json:"scale_sec_per_file"`
+	ScaleSecPerRepo     int    `json:"scale_sec_per_repo"`
+	ScaleMaxTimeoutSec  int    `json:"scale_max_timeout_sec"`
 }
 
 // Comment 行级评论。协议只认 error|warning|info（driver 对 error 级自动打回 coder 重修）。

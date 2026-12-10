@@ -103,9 +103,10 @@ cd apps/core && bash hacks/build.sh && ./bin/api # 本地编译 + 直跑 REST AP
 
 ## 模型管理
 
-- **模型列表页**：core-ui `/ops/models`（`model_profiles` 表，含 `consumers` 与 `sync_agents`）。
-- **同步到 Agent**：标记 `sync_agents=1` 的模型可一键同步给 coder / reviewer / ai-flow（路由 `/model-config/sync-aiflow`）。
-- **单 Agent 模型**：`GET/PUT /api/agents/:name/model` 写 `agents_registry.config.model_profile`（evolve-driver 消费）；`/ops/agents` 选择。
+- **模型列表页**：core-ui `/ops/models`（`model_profiles` 表：接入配置 + 能力参数 `context_length`/`max_output_tokens`/`thinking_levels` + `sync_agents` 目录开关；不管理作用到哪个 agent，per-agent 选模型在 `/ops/agents` 配置）。
+- **默认模型**：「设为默认」（`POST /model-config/:id/apply`，单 active）→ Go 核心服务分钟级热切 · ai-flow `active_model` 即时推送 · 进化链 coder/reviewer 未绑定时兜底 · pi-web/ocr 目录默认项。
+- **同步到 Agent**：标记 `sync_agents=1` 的档案在「设为默认」时同步进 pi-web / ocr 目录；pi-web 目录的 `contextWindow`/`maxTokens` 取档案能力参数（未设置用默认 262144/32000）。
+- **单 Agent 模型**：`GET/PUT /api/agents/:name/model` 写 `agents_registry.config.model_profile`（evolve-driver 消费，优先级高于默认模型）；`/ops/agents` 选择。
 - **Reviewer（ocr）**：`/ops/ocr-reviews` 头部「Reviewer 模型」下拉直接切换。
 - **ai-flow**：模型来自 `.env` 的 `AIFLOW_*`（与 `apps/ai-flow/config/config.json` 合并）。
 

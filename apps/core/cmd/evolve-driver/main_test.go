@@ -54,7 +54,8 @@ func TestRedactSecretAndFirstLine(t *testing.T) {
 	}
 }
 
-// TestCIGateError 锁定 CI 门禁（§3.8 全绿才进审批）：contract 非 ok / failed>0 / 字段缺失 → 拦截。
+// TestCIGateError 锁定 CI 门禁（§3.8 全绿才进审批）：contract=fail / failed>0 / 字段缺失 → 拦截；
+// contract=skip（本次无任何可验证项）→ 放行。
 func TestCIGateError(t *testing.T) {
 	cases := []struct {
 		out  map[string]any
@@ -65,6 +66,8 @@ func TestCIGateError(t *testing.T) {
 		{map[string]any{"contract": "fail", "failed": float64(0)}, true, "contract 失败拦截"},
 		{map[string]any{"contract": "ok", "failed": float64(2)}, true, "有失败用例拦截"},
 		{map[string]any{}, true, "字段缺失 fail-closed"},
+		{map[string]any{"contract": "skip", "failed": float64(0), "ran": false}, false, "无可验证项 skip 放行"},
+		{map[string]any{"contract": "skip", "failed": float64(1)}, true, "skip 但有失败用例仍拦截"},
 	}
 	for _, c := range cases {
 		if err := ciGateError(c.out); (err != nil) != c.want {
@@ -386,5 +389,50 @@ func TestPrefixAIFlowReviewPattern(t *testing.T) {
 		if got := prefixAIFlowReviewPattern(c.app, c.in); got != c.want {
 			t.Errorf("prefixAIFlowReviewPattern(%q, %q) = %q, want %q", c.app, c.in, got, c.want)
 		}
+	}
+}
+
+// TestArchiveUncommitted 锁定「重置前归档未提交改动」（2026-12-10 卡片 27 教训：
+// resetWorktree 静默 checkout+clean 抹掉了上一轮 coder 的未提交产出）：
+//   - 干净工作区 → 不产生归档文件；
+//   - 有未提交改动（含未跟踪新文件）→ 在 worktree **同级目录**落一个 .discarded-*.patch，
+//     内容含改动（落在 worktree 内会被下一次 git clean 删掉，等于没归档）。
+func TestArchiveUncommitted(t *testing.T) {
+	root := t.TempDir()
+	workdir := filepath.Join(root, "EV-1")
+	if err := os.MkdirAll(workdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, workdir, "init", "-q")
+	commitFile(t, workdir, "a.txt", "base\n", "init")
+
+	d := &driver{} // store=nil：无审计面时归档仍要落盘（只 log 告警）
+
+	d.archiveUncommitted(workdir)
+	if got, _ := filepath.Glob(filepath.Join(root, "*.discarded-*.patch")); len(got) != 0 {
+		t.Fatalf("干净工作区不应归档: %v", got)
+	}
+
+	if err := os.WriteFile(filepath.Join(workdir, "a.txt"), []byte("modified\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, "b.txt"), []byte("new file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.archiveUncommitted(workdir)
+
+	patches, _ := filepath.Glob(filepath.Join(root, "EV-1.discarded-*.patch"))
+	if len(patches) != 1 {
+		t.Fatalf("应归档 1 个 patch，得到 %v", patches)
+	}
+	body, err := os.ReadFile(patches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "modified") || !strings.Contains(string(body), "new file") {
+		t.Fatalf("patch 应含已跟踪改动与未跟踪新文件: %s", body)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, filepath.Base(patches[0]))); !os.IsNotExist(err) {
+		t.Fatalf("patch 不应落在 worktree 内: %v", err)
 	}
 }

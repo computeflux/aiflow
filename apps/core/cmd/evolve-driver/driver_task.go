@@ -95,18 +95,29 @@ func (d *driver) runCI(task *db.EvolveTask) (map[string]any, error) {
 	if err := json.Unmarshal([]byte(lastJSONLine(res.Stdout)), &out); err != nil {
 		return nil, fmt.Errorf("ci summary parse: %v: %s", err, tail(res.Stdout, 300))
 	}
+	// 非全绿时把 stdout 尾部一并留痕：摘要只有计数，看不出是 gofmt / go build / pytest 哪一环红的
+	// （2026-12-10 实测：contract=fail 且 junit 为空，事后无任何可定位线索）。
+	if contract, _ := out["contract"].(string); contract != "ok" {
+		out["stdout_tail"] = tail(res.Stdout, 600)
+	}
 	d.store.Log(d.ctx(), "evolve-driver", "ci_done", task.TaskNo, out)
 	// CI 门槛（§3.8：全绿才进审批）——此前只解析摘要不复核，失败也能建审批单（2026-10-08 实测）
 	if err := ciGateError(out); err != nil {
 		return nil, fmt.Errorf("%w: %s", err, tail(res.Stdout, 300))
 	}
+	if contract, _ := out["contract"].(string); contract == "skip" {
+		log.Printf("evolve %s: CI 无可验证项（contract=skip，无 go.mod / 无带测试的 python 项目）→ 放行留痕", task.TaskNo)
+	}
 	return out, nil
 }
 
-// ciGateError CI 门槛（§3.8：全绿才进审批）：contract != ok（go 构建失败或任何测试失败标记）
+// ciGateError CI 门槛（§3.8：全绿才进审批）：contract=fail（gofmt/doccheck/go build/测试红）
 // 或 failed>0 → 返回错误（调用方 rejectToHuman）；字段缺失按不通过处理（fail-closed）。
+// contract=skip = 本次**没有任何可验证项**（无 go.mod 且无带测试的 python 项目，外部 target 常见）
+// → 放行：「没东西可验」不等于「验证失败」（2026-12-10 修订）；ci_done 审计里已带
+// ran=false + no_tests + stdout_tail 留痕，人工复盘可查。
 func ciGateError(out map[string]any) error {
-	if contract, _ := out["contract"].(string); contract != "ok" {
+	if contract, _ := out["contract"].(string); contract != "ok" && contract != "skip" {
 		return fmt.Errorf("CI contract=%q（构建/测试未全绿）", contract)
 	}
 	if failed, _ := out["failed"].(float64); failed > 0 {

@@ -74,7 +74,8 @@ func Open(cfg *config.Config) (*DB, error) {
 		&FollowTarget{},
 		&LikeJob{},
 		&ErrorLog{},
-		&WorkItem{}, // S9 统一工作项（docs/plan/S9-统一工作项流水线.md）
+		&WorkItem{},         // S9 统一工作项（docs/plan/S9-统一工作项流水线.md）
+		&ReviewerSettings{}, // reviewer 运行时参数（board UI 维护，单行 id=1）
 	); err != nil {
 		return nil, fmt.Errorf("migrate database: %w", err)
 	}

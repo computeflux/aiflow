@@ -19,28 +19,15 @@ import (
 	"github.com/wetee/ai-workflow/internal/db"
 )
 
-// refreshModelsFromProfile（S8 模型管理）：model_profiles 表 active 档案的 consumers
-// 含 coder/reviewer 时，覆盖 cfg.CoderModel / ReviewerModel（下次进化执行生效）。
+// refreshModelsFromProfile（S8 模型管理）：model_profiles 表有 active 档案时，
+// 用其 model 覆盖 cfg.CoderModel / ReviewerModel（下次进化执行生效）。active
+// 档案应用到全部消费面（旧 consumers 应用范围已退役；per-agent 选模型在 board
+// 「Agent 管理」页配置，优先级高于此处，见 resolveAgentModel）。
 // 无 active / 查询失败 = 保持 env 配置不动。仅在 tick 拾取新任务前调用。
 func (d *driver) refreshModelsFromProfile() {
 	p, err := d.store.ActiveModelConfig()
 	if err != nil || p == nil {
 		return // 无 active 档案：保持 env
-	}
-	var consumers []string
-	for _, c := range strings.Split(p.Consumers, ",") {
-		if c = strings.TrimSpace(c); c != "" {
-			consumers = append(consumers, c)
-		}
-	}
-	apply := func(consumer, envModel string) string {
-		for _, c := range consumers {
-			if c == consumer && p.Model != "" && p.Model != envModel {
-				log.Printf("model-config: %s model %q → %q（档案 %q）", consumer, envModel, p.Model, p.Name)
-				return p.Model
-			}
-		}
-		return envModel
 	}
 	// provider 归一（受管目录一致性）：active 档案生效且其端点与 env 兜底
 	// 端点（CODER_BASE_URL，未设时回退 OPENAI_BASE_URL，同一套 OpenAI 兼容
@@ -56,19 +43,14 @@ func (d *driver) refreshModelsFromProfile() {
 	if p.BaseURL != "" && strings.EqualFold(strings.TrimRight(p.BaseURL, "/"), strings.TrimRight(base, "/")) {
 		d.cfg.CoderProvider = "model-managed"
 	}
-	if len(consumers) == 0 { // consumers 空 = 应用到全部消费面
-		if p.Model != "" && p.Model != d.cfg.CoderModel {
-			log.Printf("model-config: coder model %q → %q（active 档案 %q）", d.cfg.CoderModel, p.Model, p.Name)
-			d.cfg.CoderModel = p.Model
-		}
-		if p.Model != "" && p.Model != d.cfg.ReviewerModel {
-			log.Printf("model-config: reviewer model %q → %q（active 档案 %q）", d.cfg.ReviewerModel, p.Model, p.Name)
-			d.cfg.ReviewerModel = p.Model
-		}
-		return
+	if p.Model != "" && p.Model != d.cfg.CoderModel {
+		log.Printf("model-config: coder model %q → %q（active 档案 %q）", d.cfg.CoderModel, p.Model, p.Name)
+		d.cfg.CoderModel = p.Model
 	}
-	d.cfg.CoderModel = apply("coder", d.cfg.CoderModel)
-	d.cfg.ReviewerModel = apply("reviewer", d.cfg.ReviewerModel)
+	if p.Model != "" && p.Model != d.cfg.ReviewerModel {
+		log.Printf("model-config: reviewer model %q → %q（active 档案 %q）", d.cfg.ReviewerModel, p.Model, p.Name)
+		d.cfg.ReviewerModel = p.Model
+	}
 }
 
 // resolveAgentModel（S8.2 agent 级模型）：解析角色实际执行 agent 在 board「Agent 管理」
@@ -346,6 +328,21 @@ func (d *driver) runReviewerWithRetry(task *db.EvolveTask, out *coderOut) (*revi
 	return nil, "", lastErr
 }
 
+// reviewerSettings 读 board UI 维护的 reviewer 参数（reviewer_settings 表，单行 id=1）；
+// 无行 / 读失败 → nil（adapter 用代码默认，行为与引入该表之前一致）。
+func (d *driver) reviewerSettings() *agentcli.OCRSettings {
+	var row db.ReviewerSettings
+	if err := d.db.First(&row, 1).Error; err != nil {
+		return nil
+	}
+	return &agentcli.OCRSettings{
+		Concurrency: row.Concurrency, TimeoutSec: row.TimeoutSec, LLMTimeoutSec: row.LLMTimeoutSec,
+		Effort: row.Effort, ScaleFilesPerStep: row.ScaleFilesPerStep,
+		ScaleMaxConcurrency: row.ScaleMaxConcurrency, ScaleSecPerFile: row.ScaleSecPerFile,
+		ScaleSecPerRepo: row.ScaleSecPerRepo, ScaleMaxTimeoutSec: row.ScaleMaxTimeoutSec,
+	}
+}
+
 // runReviewer 调 reviewer adapter（容器内直接 exec，宿主工具链经 /host 挂载）。
 func (d *driver) runReviewer(task *db.EvolveTask, out *coderOut) (*reviewerOut, string, error) {
 	return d.runReviewerCtx(d.ctx(), task, out)
@@ -364,6 +361,11 @@ func (d *driver) runReviewerCtx(ctx context.Context, task *db.EvolveTask, out *c
 		"workdir":    workdir,
 		"base":       d.cfg.BaseBranch,
 		"start_unix": time.Now().Unix(), // 适配器据此识别本次评审产生的 ocr 会话
+	}
+	// reviewer 运行时参数（board UI 维护，reviewer_settings 表）：经 input JSON 下发。
+	// 不走环境变量：adapter 进程 env 是 hostAgentEnv 现拼的最小集，容器 env 注入不进去。
+	if s := d.reviewerSettings(); s != nil {
+		input["settings"] = s
 	}
 	b, _ := json.Marshal(input)
 

@@ -16,17 +16,21 @@ import (
 )
 
 // routes_models.go：模型管理（S8）。模型档案（model_profiles 表）的 CRUD +
-// 应用（active 切换）+ 同步到 ai-flow（model_list + 热 reload）。
+// 设为默认（POST /:id/apply，active 切换；随后推送 ai-flow + 同步 agent 目录）。
 //
-// 应用范围（consumers，逗号分隔；空 = 全部）：
-//   - core    Go 核心 LLM（api/audit/ops-report/... 经 ActiveModelConfig 周期热切）
-//   - aiflow   ai-flow 网关（apply 时推 model_list + /reload）
-//   - coder   evolve-driver coder agent（PI_MODEL，下次进化执行生效）
-//   - reviewer evolve-driver reviewer agent（OCR_MODEL，同上）
+// 档案维护两类信息：
+//   - 接入配置：provider/model/base_url/api_key/embedding_model；
+//   - 能力参数：context_length（上下文长度）/ max_output_tokens（回复长度）/
+//     thinking_levels（支持的思考强度，逗号分隔）——同步进 agent 框架目录时消费
+//     （pi-web models.json 的 contextWindow/maxTokens）。
 //
-// S8.2 agent 级模型（/agents/:name/model，见 routes_agents.go）：board「Agent 管理」页可给
-// 每个 agent（按 agent 名，不限于 coder/reviewer 两角色）单独指定模型档案，优先级高于上面的
-// 全局 consumers 匹配；evolve-driver 执行时解析为 provider="model-managed" + 档案 model。
+// 档案不管理「作用到哪个 agent」（旧 consumers 应用范围已退役）：active 档案
+// （board「设为默认」）全局生效——core（Go 核心 LLM，ActiveModelConfig 周期热切）、
+// ai-flow（设默认推 model_list + 热 reload）、evolve-driver coder/reviewer（agent
+// 未绑定时兜底，下轮进化执行生效）。
+// per-agent 选模型在 board「Agent 管理」页配置（S8.2 /agents/:name/model，见
+// routes_agents.go），优先级高于全局 active 档案；evolve-driver 执行时解析为
+// provider="model-managed" + 档案 model。
 // ocr 侧同步为 per-profile 子 provider（custom_providers["model-managed/<档案名>"]，各带
 // url/api_key，多档案多 endpoint 时 key 不串）；pi-web 侧统一在 providers["model-managed"]。
 //
@@ -40,7 +44,6 @@ func RegisterModelRoutes(r *gin.Engine, s *Store, mws ...gin.HandlerFunc) {
 	g.PUT("/:id", s.updateModel)
 	g.DELETE("/:id", s.deleteModel)
 	g.POST("/:id/apply", s.applyModel)
-	g.POST("/sync-aiflow", s.syncAIFlow)
 }
 
 // modelView 是脱敏后的档案投影（api_key → has_api_key）。
@@ -52,21 +55,27 @@ type modelView struct {
 	BaseURL        string `json:"base_url"`
 	HasAPIKey      bool   `json:"has_api_key"`
 	EmbeddingModel string `json:"embedding_model"`
-	Consumers      string `json:"consumers"`
-	SyncAgents     *int   `json:"sync_agents"`
-	Active         int    `json:"active"`
-	Note           string `json:"note"`
-	UpdatedBy      string `json:"updated_by"`
-	UpdatedAt      string `json:"updated_at"`
+	// 能力参数（0/空 = 未设置，消费方走默认）。
+	ContextLength   int    `json:"context_length"`
+	MaxOutputTokens int    `json:"max_output_tokens"`
+	ThinkingLevels  string `json:"thinking_levels"`
+	SyncAgents      *int   `json:"sync_agents"`
+	Active          int    `json:"active"`
+	Note            string `json:"note"`
+	UpdatedBy       string `json:"updated_by"`
+	UpdatedAt       string `json:"updated_at"`
 }
 
 func toModelView(p db.ModelProfile) modelView {
 	return modelView{
 		ID: p.ID, Name: p.Name, Provider: p.Provider, Model: p.Model,
 		BaseURL: p.BaseURL, HasAPIKey: p.APIKey != "",
-		EmbeddingModel: p.EmbeddingModel, Consumers: p.Consumers,
-		SyncAgents: &p.SyncAgents,
-		Active:     p.Active, Note: p.Note, UpdatedBy: p.UpdatedBy,
+		EmbeddingModel:  p.EmbeddingModel,
+		ContextLength:   p.ContextLength,
+		MaxOutputTokens: p.MaxOutputTokens,
+		ThinkingLevels:  p.ThinkingLevels,
+		SyncAgents:      &p.SyncAgents,
+		Active:          p.Active, Note: p.Note, UpdatedBy: p.UpdatedBy,
 		UpdatedAt: p.UpdatedAt.Format(time.RFC3339),
 	}
 }
@@ -78,8 +87,11 @@ type modelBody struct {
 	BaseURL        string `json:"base_url"`
 	APIKey         string `json:"api_key"`
 	EmbeddingModel string `json:"embedding_model"`
-	Consumers      string `json:"consumers"`
-	Note           string `json:"note"`
+	// 能力参数（0/空 = 未设置）。
+	ContextLength   int    `json:"context_length"`
+	MaxOutputTokens int    `json:"max_output_tokens"`
+	ThinkingLevels  string `json:"thinking_levels"`
+	Note            string `json:"note"`
 	// SyncAgents：该档案是否纳入「同步给 agent 框架」的目录（S8.1）。
 	// nil = 默认开启（建档即入 agent 目录）；false = 仅供全局热切，不进目录。
 	SyncAgents *bool `json:"sync_agents"`
@@ -99,7 +111,9 @@ func (b *modelBody) apply(p *db.ModelProfile) {
 	p.Model = b.Model
 	p.BaseURL = b.BaseURL
 	p.EmbeddingModel = b.EmbeddingModel
-	p.Consumers = b.Consumers
+	p.ContextLength = b.ContextLength
+	p.MaxOutputTokens = b.MaxOutputTokens
+	p.ThinkingLevels = b.ThinkingLevels
 	p.Note = b.Note
 	if b.APIKey != "" { // 空 = 保留原 key（编辑不回填）
 		p.APIKey = b.APIKey
@@ -194,7 +208,7 @@ func (s *Store) deleteModel(ctx *gin.Context) {
 		return
 	}
 	if p.Active == 1 {
-		ctx.JSON(http.StatusBadRequest, gin.H{"error": "生效中的模型不能删除，请先应用其他模型"})
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "默认模型不能删除，请先将其他模型设为默认"})
 		return
 	}
 	if err := s.db.WithContext(ctx).Delete(&p).Error; err != nil {
@@ -205,8 +219,9 @@ func (s *Store) deleteModel(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-// applyModel 把指定档案设为 active：单 active（应用层事务），随后尽力同步
-// ai-flow（档案 consumers 含 aiflow 时）。Go 核心侧由周期 ticker 拉取生效。
+// applyModel（board「设为默认」）把指定档案设为 active：单 active（应用层事务），
+// 随后推送 ai-flow（model_list + active_model 热切）并同步 agent 模型目录。
+// Go 核心侧由周期 ticker 拉取生效；per-agent 绑定（「Agent 管理」页）优先级更高。
 func (s *Store) applyModel(ctx *gin.Context) {
 	id, ok := pathID(ctx)
 	if !ok {
@@ -226,15 +241,13 @@ func (s *Store) applyModel(ctx *gin.Context) {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	s.Log(ctx, actorOf(ctx), "model_applied", p.Name, gin.H{"model": p.Model, "consumers": p.Consumers})
+	s.Log(ctx, actorOf(ctx), "model_applied", p.Name, gin.H{"model": p.Model})
 
 	res := gin.H{"ok": true, "applied": toModelView(p)}
-	if consumerHas(p.Consumers, "aiflow") {
-		if msg, err := s.pushAIBot(); err != nil {
-			res["aiflow"] = "同步失败：" + err.Error()
-		} else {
-			res["aiflow"] = msg
-		}
+	if msg, err := s.pushAIBot(); err != nil {
+		res["aiflow"] = "同步失败：" + err.Error()
+	} else {
+		res["aiflow"] = msg
 	}
 	// S8.1：agent 框架模型目录同步（pi-web/ocr 宿主配置文件；ai-flow 走上方 /models）。
 	if agents, err := s.SyncAgentsToFrameworks(); err != nil {
@@ -245,15 +258,8 @@ func (s *Store) applyModel(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, res)
 }
 
-// syncAIFlow 手动把 active 档案推送到 ai-flow（model_list + reload）。
-func (s *Store) syncAIFlow(ctx *gin.Context) {
-	msg, err := s.pushAIBot()
-	if err != nil {
-		ctx.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
-		return
-	}
-	ctx.JSON(http.StatusOK, gin.H{"ok": true, "aiflow": msg})
-}
+// syncAIFlow 已退役（2026-12-10）：设默认（applyModel）已无条件推送 ai-flow，
+// 手动同步按钮/路由不再保留；pushAIBot 仅供 applyModel 使用。
 
 // pushAIBot 把当前 active 档案写入 ai-flow 的 model_list 并触发热 reload。
 // ai-flow 地址 = AI_FLOW_BASE_URL（默认 http://ai-flow:8134）。
@@ -363,37 +369,6 @@ func httpRequest(method, url string, body []byte) (int, []byte, error) {
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	return resp.StatusCode, data, nil
-}
-
-func consumerHas(consumers, name string) bool {
-	if consumers == "" {
-		return true // 空 = 全部消费面
-	}
-	for _, c := range splitTrim(consumers) {
-		if c == name {
-			return true
-		}
-	}
-	return false
-}
-
-func splitTrim(s string) []string {
-	out := []string{}
-	cur := ""
-	for _, r := range s {
-		if r == ',' || r == ' ' {
-			if cur != "" {
-				out = append(out, cur)
-				cur = ""
-			}
-			continue
-		}
-		cur += string(r)
-	}
-	if cur != "" {
-		out = append(out, cur)
-	}
-	return out
 }
 
 func truncate(s string, n int) string {

@@ -165,9 +165,10 @@ var ensureTables = []string{
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	// model_profiles：模型管理（S8）目录。每行一个模型档案；active 标记唯一
 	// 生效档（应用时应用层保证单 active）。base_url/api_key 是 OpenAI 兼容
-	// 端点与密钥（api_key 仅服务端使用，列表接口脱敏）；consumers 标记该档
-	// 适用的消费面（core=Go 核心 LLM，aiflow=ai-flow 网关，coder/reviewer=进化链，
-	// 逗号分隔；空 = 全部）。embedding_model 仅 core 面有意义。
+	// 端点与密钥（api_key 仅服务端使用，列表接口脱敏）。context_length /
+	// max_output_tokens / thinking_levels 是能力参数（同步进 agent 框架目录时
+	// 消费；0/空 = 未设置走默认）。agent 级选模型不在此表管理：见
+	// agents_registry.config.model_profile（board「Agent 管理」页，S8.2）。
 	`CREATE TABLE IF NOT EXISTS model_profiles (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(64) NOT NULL UNIQUE,
@@ -176,7 +177,9 @@ var ensureTables = []string{
   base_url VARCHAR(255) NOT NULL DEFAULT '',
   api_key VARCHAR(255) NOT NULL DEFAULT '',
   embedding_model VARCHAR(128) NOT NULL DEFAULT '',
-  consumers VARCHAR(128) NOT NULL DEFAULT '',
+  context_length INT NOT NULL DEFAULT 0,
+  max_output_tokens INT NOT NULL DEFAULT 0,
+  thinking_levels VARCHAR(128) NOT NULL DEFAULT '',
   sync_agents TINYINT NOT NULL DEFAULT 1,
   active TINYINT NOT NULL DEFAULT 0,
   note VARCHAR(255) NOT NULL DEFAULT '',
@@ -187,7 +190,14 @@ var ensureTables = []string{
 }
 
 // ensureColumns 兜底列（老表缺列时 ALTER ADD COLUMN，与 skills.sql 同一约定）。
-var ensureColumns = map[string]map[string]string{}
+var ensureColumns = map[string]map[string]string{
+	// 2026-12-10：模型能力参数三列（老库补列；旧 consumers 列退役不删，留存无害）。
+	"model_profiles": {
+		"context_length":    "INT NOT NULL DEFAULT 0",
+		"max_output_tokens": "INT NOT NULL DEFAULT 0",
+		"thinking_levels":   "VARCHAR(128) NOT NULL DEFAULT ''",
+	},
+}
 
 // EnsureSchema 建表 + 补列 + audit_logs 月分区初始化。幂等，可在各进程启动时调用。
 func (s *Store) EnsureSchema() error {

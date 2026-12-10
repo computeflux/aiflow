@@ -98,7 +98,7 @@ export function OcrReviews() {
         setModelMsg("");
         try {
             await setAgentModel(reviewerModel.agent, modelDraft ?? "");
-            setModelMsg(`reviewer（${reviewerModel.agent}）模型 → ${modelDraft || "全局生效模型"}，下轮进化执行生效`);
+            setModelMsg(`reviewer（${reviewerModel.agent}）模型 → ${modelDraft || "默认模型"}，下轮进化执行生效`);
             setModelDraft(null);
             await reloadReviewerModel();
         } catch (e) {
@@ -132,7 +132,7 @@ export function OcrReviews() {
                         onChange={(e) => setModelDraft(e.target.value)}
                         className="border border-(--border-subtle) bg-(--bg-elevated) px-3 py-2 text-xs text-(--text-primary) outline-none focus:border-(--accent)"
                     >
-                        <option value="">全局生效模型</option>
+                        <option value="">默认模型</option>
                         {agentProfiles.map((p) => (
                             <option key={p.id} value={p.name}>{p.name}（{p.model}）</option>
                         ))}

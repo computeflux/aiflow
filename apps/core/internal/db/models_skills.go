@@ -234,25 +234,29 @@ func IsEvolveTaskFinished(status string) bool {
 }
 
 // ModelProfile 是模型管理（S8）的模型档案（对应表 model_profiles）。
-// active=1 的档案是全局生效模型：应用（PUT /model-config/apply）时应用层
-// 保证单 active；Go 核心服务（api/audit/ops-report/...）启动 + 周期 ticker
-// 读活动档热切 LLM；ai-flow 经 /model-config/sync-aiflow 推 model_list。
+// active=1 的档案是默认模型（board「设为默认」，POST /model-config/:id/apply）：
+// 应用层保证单 active；Go 核心服务（api/audit/ops-report/...）启动 + 周期 ticker
+// 读活动档热切 LLM；设默认时同步推 ai-flow model_list + agent 模型目录。
 // api_key 仅服务端消费，列表接口必须脱敏（见 routes_models.go）。
 type ModelProfile struct {
-	ID             uint      `gorm:"primaryKey" json:"id"`
-	Name           string    `gorm:"size:64;uniqueIndex;not null" json:"name"`
-	Provider       string    `gorm:"size:32;not null;default:openai" json:"provider"`
-	Model          string    `gorm:"size:128;not null" json:"model"`
-	BaseURL        string    `gorm:"size:255;not null;default:''" json:"base_url"`
-	APIKey         string    `gorm:"size:255;not null;default:''" json:"api_key"`
-	EmbeddingModel string    `gorm:"size:128;not null;default:''" json:"embedding_model"`
-	Consumers      string    `gorm:"size:128;not null;default:''" json:"consumers"`
-	SyncAgents     int       `gorm:"not null;default:1" json:"sync_agents"` // 1=纳入 agent 框架模型目录（S8.1）
-	Active         int       `gorm:"not null;default:0" json:"active"`
-	Note           string    `gorm:"size:255;not null;default:''" json:"note"`
-	UpdatedBy      string    `gorm:"size:64;not null;default:''" json:"updated_by"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	ID             uint   `gorm:"primaryKey" json:"id"`
+	Name           string `gorm:"size:64;uniqueIndex;not null" json:"name"`
+	Provider       string `gorm:"size:32;not null;default:openai" json:"provider"`
+	Model          string `gorm:"size:128;not null" json:"model"`
+	BaseURL        string `gorm:"size:255;not null;default:''" json:"base_url"`
+	APIKey         string `gorm:"size:255;not null;default:''" json:"api_key"`
+	EmbeddingModel string `gorm:"size:128;not null;default:''" json:"embedding_model"`
+	// 能力参数（模型档案自身属性，同步进 agent 框架目录时消费；0/空 = 未设置走默认）。
+	// 档案不管理「作用到哪个 agent」：agent 级选模型在 board「Agent 管理」页配置（S8.2）。
+	ContextLength   int       `gorm:"not null;default:0" json:"context_length"`            // 上下文长度（tokens；未设置同步默认 262144）
+	MaxOutputTokens int       `gorm:"not null;default:0" json:"max_output_tokens"`         // 回复长度（最大输出 tokens；未设置同步默认 32000）
+	ThinkingLevels  string    `gorm:"size:128;not null;default:''" json:"thinking_levels"` // 支持的思考强度（逗号分隔，如 low,medium,high）
+	SyncAgents      int       `gorm:"not null;default:1" json:"sync_agents"`               // 1=纳入 agent 框架模型目录（S8.1）
+	Active          int       `gorm:"not null;default:0" json:"active"`
+	Note            string    `gorm:"size:255;not null;default:''" json:"note"`
+	UpdatedBy       string    `gorm:"size:64;not null;default:''" json:"updated_by"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 func (ModelProfile) TableName() string { return "model_profiles" }
