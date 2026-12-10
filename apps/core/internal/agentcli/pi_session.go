@@ -289,7 +289,7 @@ func (c *piWeb) sendSteer(ctx context.Context, sessionID, message string) (strin
 
 // createSession 新建会话（完整提示词 + cwd + provider/model + 工具预设），返回 session ID。
 // toolPreset 是预设名（full/default/...），在这里展开成显式 toolNames 数组后随请求下发
-// （见 pi_tools.go 的 piPresetTools）；pi-web resolveToolSelection 拒绝 toolNames 与
+// （见 pi_tools.go 的 piToolNamesByPreset）；pi-web resolveToolSelection 拒绝 toolNames 与
 // toolPreset 同传，故只下发 toolNames。预设 none 展开为空数组 → 不带该字段；
 // 非空时显式生效（扩展工具仍由 pi-web 自动追加），避免 pi-web 默认值漂移。
 func (c *piWeb) createSession(ctx context.Context, cwd, message, provider, model, toolPreset string) (string, error) {
@@ -301,7 +301,7 @@ func (c *piWeb) createSession(ctx context.Context, cwd, message, provider, model
 		"modelId":  model,
 	}
 	// 预设名在这里展开成内置工具名数组后下发（pi-web 的 set_tools RPC 分支只认
-	// toolNames；见 pi_tools.go 的 piPresetTools）。空数组（预设 none）不下发。
+	// toolNames；见 pi_tools.go 的 piToolNamesByPreset）。空数组（预设 none）不下发。
 	if toolNames := coderSessionToolNames(toolPreset); len(toolNames) > 0 {
 		payload["toolNames"] = toolNames
 	}

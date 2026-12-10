@@ -54,7 +54,8 @@ func TestRedactSecretAndFirstLine(t *testing.T) {
 	}
 }
 
-// TestCIGateError 锁定 CI 门禁（§3.8 全绿才进审批）：contract 非 ok / failed>0 / 字段缺失 → 拦截。
+// TestCIGateError 锁定 CI 门禁（§3.8 全绿才进审批）：contract=fail / failed>0 / 字段缺失 → 拦截；
+// contract=skip（本次无任何可验证项）→ 放行。
 func TestCIGateError(t *testing.T) {
 	cases := []struct {
 		out  map[string]any
@@ -65,6 +66,8 @@ func TestCIGateError(t *testing.T) {
 		{map[string]any{"contract": "fail", "failed": float64(0)}, true, "contract 失败拦截"},
 		{map[string]any{"contract": "ok", "failed": float64(2)}, true, "有失败用例拦截"},
 		{map[string]any{}, true, "字段缺失 fail-closed"},
+		{map[string]any{"contract": "skip", "failed": float64(0), "ran": false}, false, "无可验证项 skip 放行"},
+		{map[string]any{"contract": "skip", "failed": float64(1)}, true, "skip 但有失败用例仍拦截"},
 	}
 	for _, c := range cases {
 		if err := ciGateError(c.out); (err != nil) != c.want {
@@ -386,5 +389,144 @@ func TestPrefixAIFlowReviewPattern(t *testing.T) {
 		if got := prefixAIFlowReviewPattern(c.app, c.in); got != c.want {
 			t.Errorf("prefixAIFlowReviewPattern(%q, %q) = %q, want %q", c.app, c.in, got, c.want)
 		}
+	}
+}
+
+// TestArchiveUncommitted 锁定「重置前归档未提交改动」（2026-12-10 卡片 27 教训：
+// resetWorktree 静默 checkout+clean 抹掉了上一轮 coder 的未提交产出）：
+//   - 干净工作区 → 不产生归档文件；
+//   - 有未提交改动（含未跟踪新文件）→ 在 worktree **同级目录**落一个 .discarded-*.patch，
+//     内容含改动（落在 worktree 内会被下一次 git clean 删掉，等于没归档）。
+func TestArchiveUncommitted(t *testing.T) {
+	root := t.TempDir()
+	workdir := filepath.Join(root, "EV-1")
+	if err := os.MkdirAll(workdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, workdir, "init", "-q")
+	commitFile(t, workdir, "a.txt", "base\n", "init")
+
+	d := &driver{} // store=nil：无审计面时归档仍要落盘（只 log 告警）
+
+	d.archiveUncommitted(workdir)
+	if got, _ := filepath.Glob(filepath.Join(root, "*.discarded-*.patch")); len(got) != 0 {
+		t.Fatalf("干净工作区不应归档: %v", got)
+	}
+
+	if err := os.WriteFile(filepath.Join(workdir, "a.txt"), []byte("modified\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workdir, "b.txt"), []byte("new file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.archiveUncommitted(workdir)
+
+	patches, _ := filepath.Glob(filepath.Join(root, "EV-1.discarded-*.patch"))
+	if len(patches) != 1 {
+		t.Fatalf("应归档 1 个 patch，得到 %v", patches)
+	}
+	body, err := os.ReadFile(patches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "modified") || !strings.Contains(string(body), "new file") {
+		t.Fatalf("patch 应含已跟踪改动与未跟踪新文件: %s", body)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, filepath.Base(patches[0]))); !os.IsNotExist(err) {
+		t.Fatalf("patch 不应落在 worktree 内: %v", err)
+	}
+}
+
+// TestCommitWorktreeDropsGitlinkAndToleratesEmpty 锁定生产场景（2026-12-10 卡 29 实测）：
+// worktree 里只有嵌套子仓库（add -A 记成 gitlink）而无真实主仓库改动时，
+// commitWorktree 应：剔除 gitlink → 容忍空提交（git 文案是「nothing added to commit
+// but untracked files present」，少认一种就会把「本任务无主仓库改动」误判成 merge_failed）。
+func TestCommitWorktreeDropsGitlinkAndToleratesEmpty(t *testing.T) {
+	root := t.TempDir()
+	gitIn(t, root, "init", "-q")
+	commitFile(t, root, "a.txt", "a\n", "init")
+	inner := filepath.Join(root, "apps", "inner")
+	if err := os.MkdirAll(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, inner, "init", "-q")
+	commitFile(t, inner, "x.txt", "x\n", "init")
+
+	d := &driver{}
+	if err := d.commitWorktree(root, &db.EvolveTask{TaskNo: "T-1"}); err != nil {
+		t.Fatalf("gitlink 剔除后空提交应被容忍: %v", err)
+	}
+	if stage, _ := runGit(root, "ls-files", "--stage", "--", "apps/inner"); strings.TrimSpace(stage) != "" {
+		t.Fatalf("gitlink 不应进索引: %q", stage)
+	}
+	if n, _ := runGit(root, "rev-list", "--count", "HEAD"); strings.TrimSpace(n) != "1" {
+		t.Fatalf("空提交不应产生新 commit，得到 %q", n)
+	}
+}
+
+// TestDropNestedRepoGitlinks 锁定「add -A 误记的嵌套子仓库 gitlink 提交前剔除」：
+//   - HEAD 未跟踪、本次 add 新记的 gitlink（160000）→ 从索引剔除，不误伤普通跟踪文件、不动工作区；
+//   - HEAD 已跟踪的 gitlink（历史污染，如卡 27 合入 main 后）→ 保持原样（分支上删它会变成
+//     「删 vs 加」冲突，同样卡合并；清污染走单独人工提交）。
+func TestDropNestedRepoGitlinks(t *testing.T) {
+	// 用例 1：HEAD 未跟踪 → 剔除
+	root := t.TempDir()
+	gitIn(t, root, "init", "-q")
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, root, "add", "a.txt") // 只加 a.txt：commitFile 的 add -A 会把嵌套仓库一起记进 HEAD
+	gitIn(t, root, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init")
+	inner := filepath.Join(root, "apps", "inner")
+	if err := os.MkdirAll(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, inner, "init", "-q")
+	commitFile(t, inner, "x.txt", "x\n", "init")
+
+	if out, err := runGit(root, "add", "-A"); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	if head, _ := runGit(root, "ls-tree", "HEAD", "--", "apps/inner"); strings.TrimSpace(head) != "" {
+		t.Fatalf("前置条件失败：HEAD 不应跟踪嵌套仓库，得到 %q", head)
+	}
+	if stage, _ := runGit(root, "ls-files", "--stage", "--", "apps/inner"); !strings.Contains(stage, "160000") {
+		t.Fatalf("前置条件失败：add -A 应把嵌套仓库记成 gitlink，得到 %q", stage)
+	}
+
+	d := &driver{} // store=nil：无审计面时剔除仍要生效
+	d.dropNestedRepoGitlinks(root, &db.EvolveTask{TaskNo: "T-1"})
+
+	if stage2, _ := runGit(root, "ls-files", "--stage", "--", "apps/inner"); strings.TrimSpace(stage2) != "" {
+		t.Fatalf("gitlink 应被剔除，得到 %q", stage2)
+	}
+	if tracked, _ := runGit(root, "ls-files", "--", "a.txt"); strings.TrimSpace(tracked) == "" {
+		t.Fatalf("普通跟踪文件不应被误删")
+	}
+	if _, err := os.Stat(filepath.Join(inner, "x.txt")); err != nil {
+		t.Fatalf("--cached 不应动工作区: %v", err)
+	}
+
+	// 用例 2：HEAD 已跟踪（历史污染）→ 保持原样
+	polluted := t.TempDir()
+	gitIn(t, polluted, "init", "-q")
+	pInner := filepath.Join(polluted, "apps", "inner")
+	if err := os.MkdirAll(pInner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, pInner, "init", "-q")
+	commitFile(t, pInner, "x.txt", "x\n", "init")
+	if out, err := runGit(polluted, "add", "-A"); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	if out, err := runGit(polluted, "-c", "user.name=test", "-c", "user.email=test@example.com",
+		"commit", "-q", "-m", "polluted"); err != nil {
+		t.Fatalf("commit: %v: %s", err, out)
+	}
+	before, _ := runGit(polluted, "ls-files", "--stage", "--", "apps/inner")
+	d.dropNestedRepoGitlinks(polluted, &db.EvolveTask{TaskNo: "T-2"})
+	after, _ := runGit(polluted, "ls-files", "--stage", "--", "apps/inner")
+	if before != after {
+		t.Fatalf("HEAD 已跟踪的 gitlink 不应被改动: before=%q after=%q", before, after)
 	}
 }

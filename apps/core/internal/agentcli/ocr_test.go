@@ -166,3 +166,68 @@ func TestTruncateSuggestion(t *testing.T) {
 		t.Fatalf("正文应被截断到 %d 字符内，实际 %d", commentMessageMax, len(got[0].Message))
 	}
 }
+
+// TestScaleOCRForVolume 锁定 reviewer 按改动文件量放大并发/预算的口径（2026-12-10）：
+// 基线 2 并发 + 3600s；每 10 个改动文件 +1 并发（上限 8）；
+// 预算 = 3600 + 90*文件数 + 300*(仓库数-1)（上限 4h）。空 diff 不放大。
+func TestScaleOCRForVolume(t *testing.T) {
+	cases := []struct {
+		files    int
+		repos    int
+		wantConc int
+		wantSec  int
+		name     string
+	}{
+		{0, 11, 2, 3600, "空 diff 不放大"},
+		{5, 11, 2, 3600 + 5*90 + 10*300, "小 diff：并发不变、预算加仓库开销"},
+		{41, 11, 6, 3600 + 41*90 + 10*300, "41 文件 11 仓库（卡 27 量级）"},
+		{500, 11, 8, 4 * 3600, "超大 diff 双封顶"},
+	}
+	for _, c := range cases {
+		env := OCREnv{Concurrency: 2, TimeoutSec: 3600}
+		gotSec := scaleOCRForVolume(&env, c.files, c.repos, defaultOCRScaleParams())
+		if env.Concurrency != c.wantConc || gotSec != c.wantSec {
+			t.Errorf("%s: scaleOCRForVolume(files=%d, repos=%d) = conc %d / sec %d，want %d / %d",
+				c.name, c.files, c.repos, env.Concurrency, gotSec, c.wantConc, c.wantSec)
+		}
+	}
+}
+
+// TestDiffFileCount 只数行首的 diff --git 文件头（hunk 正文里的同名字符串不算）。
+func TestDiffFileCount(t *testing.T) {
+	diff := "diff --git a/x.go b/x.go\nindex 1..2 100644\n--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-diff --git inside body\nold\n+new\ndiff --git b/y.go b/y.go\n@@ -1 +1 @@\n-a\n+b\n"
+	if got := diffFileCount(diff); got != 2 {
+		t.Fatalf("diffFileCount = %d，want 2", got)
+	}
+}
+
+// TestApplyOCRSettings 锁定 UI 下发参数（reviewer_settings 表）的覆盖口径：
+// nil = 全代码默认；0 值不覆盖；scale_sec_per_repo 例外（0 是有意值）；effort 去空白。
+func TestApplyOCRSettings(t *testing.T) {
+	env := OCREnv{Concurrency: 2, TimeoutSec: 3600, LLMTimeout: 1800}
+	if p := applyOCRSettings(&env, nil); p != defaultOCRScaleParams() || env.Concurrency != 2 || env.TimeoutSec != 3600 {
+		t.Fatalf("nil settings 应全默认: env=%+v p=%+v", env, p)
+	}
+
+	env2 := OCREnv{Concurrency: 2, TimeoutSec: 3600, LLMTimeout: 1800}
+	p2 := applyOCRSettings(&env2, &OCRSettings{
+		Concurrency: 4, TimeoutSec: 7200, LLMTimeoutSec: 900, Effort: " high ",
+		ScaleFilesPerStep: 5, ScaleMaxConcurrency: 12, ScaleSecPerFile: 30,
+		ScaleSecPerRepo: 0, ScaleMaxTimeoutSec: 20000,
+	})
+	if env2.Concurrency != 4 || env2.TimeoutSec != 7200 || env2.LLMTimeout != 900 || env2.Effort != "high" {
+		t.Fatalf("env 覆盖错误: %+v", env2)
+	}
+	if want := (ocrScaleParams{FilesPerStep: 5, MaxConcurrency: 12, SecPerFile: 30, SecPerRepo: 0, MaxTimeoutSec: 20000}); p2 != want {
+		t.Fatalf("scale params = %+v, want %+v", p2, want)
+	}
+
+	env3 := OCREnv{Concurrency: 2, TimeoutSec: 3600, LLMTimeout: 1800, Effort: "medium"}
+	p3 := applyOCRSettings(&env3, &OCRSettings{ScaleSecPerRepo: 0})
+	if env3.Concurrency != 2 || env3.TimeoutSec != 3600 || env3.Effort != "medium" {
+		t.Fatalf("0 值不应覆盖其余字段: %+v", env3)
+	}
+	if p3.SecPerRepo != 0 || p3.SecPerFile != ocrSecPerFile {
+		t.Fatalf("SecPerRepo=0 应生效、SecPerFile 应保持默认: %+v", p3)
+	}
+}

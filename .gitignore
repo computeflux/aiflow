@@ -105,3 +105,19 @@ apps/core/health-patrol
 apps/minishop/dist-ssr/
 docs/
 apps/ai-bot/ai-bot
+
+# 外部可选项目：各自是独立 git 仓库（remote = github.com/computeflux/<name>），
+# 主仓库不纳管、不追踪（2026-12-10）。此前它们被 git add -A 误记成 gitlink（160000）
+# 进了 tree，两个 evolve 分支各带各的 SHA → 合入 main 时 add/add 冲突卡死 mergeToMain。
+# 驱动侧已有 commitWorktree.dropNestedRepoGitlinks 兜底，这里是人工 git add -A 的兜底。
+/apps/actives/
+/apps/c2c/
+/apps/game/
+/apps/minishop/
+/apps/social/
+/apps/dapp/
+/apps/tee-node/
+/apps/tee-node-monitor/
+/apps/web3auth/
+/apps/contract-deploy/
+/apps/pi-web/

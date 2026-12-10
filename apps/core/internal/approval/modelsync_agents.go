@@ -7,8 +7,9 @@
 //   - pi-web（coder/analyst 宿主运行时，:30141）：pi-web 以 $HOME/.pi/agent/
 //     models.json 为自定义 provider 目录（进化链 adapter 传 provider/modelId 必须
 //     命中该目录）。driver 与 pi-web 同宿主（CODER_HOST_HOME=/host 挂载宿主 HOME），
-//     故直接原子写该文件：合并 providers["model-managed"]，并按 consumers 标记
-//     enabledModels（pi-web 模型面板可见集，pi 启动时读取）；
+//     故直接原子写该文件：合并 providers["model-managed"]（contextWindow/maxTokens
+//     取档案能力参数 context_length/max_output_tokens），并把档案模型写入
+//     settings.json enabledModels（pi-web 模型面板可见集，pi 启动时读取）；
 //   - ocr（reviewer 宿主 CLI）：~/.opencodereview/config.json 的 custom_providers
 //     同理，provider "model-managed" 下挂全部档案 models。
 //
@@ -170,14 +171,28 @@ func managedModelBase(entry string) (string, bool) {
 	return entry, true
 }
 
+// pi-web 目录默认能力参数：档案未设置 context_length / max_output_tokens 时沿用。
+const (
+	defaultPiContextWindow = 262144
+	defaultPiMaxTokens     = 32000
+)
+
 func profileModel(p db.ModelProfile, apiKey string) map[string]any {
+	ctxWindow := p.ContextLength
+	if ctxWindow <= 0 {
+		ctxWindow = defaultPiContextWindow
+	}
+	maxTokens := p.MaxOutputTokens
+	if maxTokens <= 0 {
+		maxTokens = defaultPiMaxTokens
+	}
 	return map[string]any{
 		"id":            p.Model,
 		"apiKey":        apiKey,
 		"name":          p.Name,
 		"reasoning":     true,
-		"contextWindow": 262144,
-		"maxTokens":     32000,
+		"contextWindow": ctxWindow,
+		"maxTokens":     maxTokens,
 		"compat":        map[string]any{"supportsDeveloperRole": false},
 	}
 }

@@ -12,7 +12,12 @@
 # 输出：
 #   JUnit XML → $CI_OUT_DIR/<task_no>-<target>.xml
 #   stdout 末行 JSON 摘要（evolve-driver 解析）：
-#   {"junit":"...","passed":N,"failed":M,"contract":"ok|fail"}
+#   {"junit":"...","passed":N,"failed":M,"contract":"ok|skip|fail","ran":bool,"no_tests":[...]}
+#   contract 三态（2026-12-10 修订）：
+#     fail = 验证了但失败（gofmt/doccheck/go build/go test/pytest 任一红）；
+#     skip = **没有任何可验证项**（无 go.mod 且无带测试的 python 项目）——不是失败，
+#            evolve-driver 放行并留痕（ran=false + no_tests），避免外部 target 被误判；
+#     ok   = 跑过验证且全绿。
 #
 # 运行环境：ci-runner 容器（deploy/Dockerfile.ci），仓库 worktree 挂 /work（只读）。
 set -uo pipefail
@@ -25,11 +30,14 @@ mkdir -p "$OUT_DIR"
 CONTRACT="ok"
 FAILED=0
 NO_TESTS=""
+# RAN=1 表示本次真的跑过验证（go build/test 或 pytest）；全程一个验证都没跑 → contract=skip。
+RAN=0
 
 cd "$REPO"
 # 主 Go 模块已迁 apps/core（2026-10-10 仓库重组）；worktree 内路径为 apps/core/go.mod
 if [ -f apps/core/go.mod ]; then
   cd apps/core
+  RAN=1
   # Google style 基线（2026-11-18 结构治理接入）：gofmt + 导出符号 doc comment。
   # 计入 contract（失败置 CONTRACT=fail），不进 go test 计数体系；存量已全量补齐（基线零告警）。
   echo ">>> gofmt -l cmd internal（格式基线）"
@@ -100,6 +108,7 @@ for d in "$REPO"/apps/*/; do
     # 会污染 JUnit XML 汇总的 glob（task_no-*.xml 同目录），且自举网络失败时行为不可控。
     if python3 -c 'import pytest' >/dev/null 2>&1; then
       echo ">>> python3 -m pytest $name（无 .venv，系统 pytest 兜底；只跑含 def test_ 的文件，纯手工脚本不收集）"
+      RAN=1
       if (cd "$d" && PYTEST_ADDOPTS="-p no:cacheprovider" python3 -m pytest "${HERMETIC[@]}" --junitxml "$OUT_DIR/$TASK_NO-$name.xml" -q); then
         :
       else
@@ -118,6 +127,7 @@ for d in "$REPO"/apps/*/; do
     continue
   fi
   	echo ">>> .venv/python/bin/python -m pytest $name"
+  	RAN=1
   	SP="$(ls -d "$d"/.venv/lib/python3.*/site-packages 2>/dev/null | head -1)"
   	# PYTEST_ADDOPTS=-p no:cacheprovider：/work 是真只读挂载（2026-11 实测 CI 容器内
   	# .pytest_cache 写入报 Errno 30 Read-only file system），禁用 cacheprovider 避免尾写盘失败。
@@ -136,8 +146,13 @@ for d in "$REPO"/apps/*/; do
   	fi
 done
 
+# 无可验证项（既无 go.mod 也无带测试的 python 项目）→ 明示留痕，摘要走 contract=skip。
+if [ "$RAN" != "1" ] && [ "$CONTRACT" != "fail" ] && [ "$FAILED" != "1" ]; then
+  echo ">>> 无任何可验证项（无 go.mod、无带测试的 python 项目）→ contract=skip（不是验证失败）" >&2
+fi
+
 # 汇总 JUnit（只统计叶子 testsuite，避免 gotestsum 嵌套重复计数）
-CI_CONTRACT="$CONTRACT" CI_FAILED="$FAILED" CI_NO_TESTS="$NO_TESTS" python3 - "$OUT_DIR" "$TASK_NO" <<'PY'
+CI_CONTRACT="$CONTRACT" CI_FAILED="$FAILED" CI_NO_TESTS="$NO_TESTS" CI_RAN="$RAN" python3 - "$OUT_DIR" "$TASK_NO" <<'PY'
 import glob, json, os, sys
 import xml.etree.ElementTree as ET
 out_dir, task_no = sys.argv[1], sys.argv[2]
@@ -155,12 +170,19 @@ for f in sorted(glob.glob(os.path.join(out_dir, task_no + "-*.xml"))):
         tests += int(suite.get("tests", "0"))
         failures += int(suite.get("failures", "0")) + int(suite.get("errors", "0"))
         skipped += int(suite.get("skipped", "0"))
-contract = "fail" if (os.environ.get("CI_CONTRACT") == "fail" or os.environ.get("CI_FAILED") == "1") else "ok"
+ran = os.environ.get("CI_RAN") == "1"
+if os.environ.get("CI_CONTRACT") == "fail" or os.environ.get("CI_FAILED") == "1":
+    contract = "fail"      # 验证了但失败
+elif not ran:
+    contract = "skip"      # 没有任何可验证项（无配置/无测试）→ 不算失败
+else:
+    contract = "ok"
 print(json.dumps({
     "junit": " ".join(files),
     "passed": tests - failures - skipped,
     "failed": failures,
     "contract": contract,
+    "ran": ran,
     "no_tests": [x for x in os.environ.get("CI_NO_TESTS", "").split() if x],
 }))
 PY

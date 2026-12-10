@@ -437,20 +437,21 @@ export async function getEvolveTask(id: number): Promise<EvolveTaskDetail> { con
 export interface ModelProfile {
   id: number; name: string; provider: string; model: string;
   base_url: string; has_api_key: boolean; embedding_model: string;
-  consumers: string; sync_agents?: number; active: number; note: string;
+  context_length: number; max_output_tokens: number; thinking_levels: string;
+  sync_agents?: number; active: number; note: string;
   updated_by: string; updated_at: string;
 }
 export interface ModelProfileBody {
   name: string; provider?: string; model: string; base_url?: string;
-  api_key?: string; embedding_model?: string; consumers?: string; note?: string;
+  api_key?: string; embedding_model?: string; note?: string;
+  context_length?: number; max_output_tokens?: number; thinking_levels?: string;
   sync_agents?: boolean;
 }
 export async function listModelProfiles(): Promise<ModelProfile[]> { const res = await request(`${getApiBase()}/model-config`, undefined, "fetch models failed"); const data = await res.json(); return data?.models ?? []; }
 export async function createModelProfile(b: ModelProfileBody): Promise<ModelProfile> { const res = await request(`${getApiBase()}/model-config`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) }, "create model failed"); const d = await res.json(); if (!res.ok) throw new Error((d as any)?.error || "create model failed"); return d.model; }
 export async function updateModelProfile(id: number, b: ModelProfileBody): Promise<ModelProfile> { const res = await request(`${getApiBase()}/model-config/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) }, "update model failed"); const d = await res.json(); if (!res.ok) throw new Error((d as any)?.error || "update model failed"); return d.model; }
 export async function deleteModelProfile(id: number): Promise<void> { const res = await request(`${getApiBase()}/model-config/${id}`, { method: "DELETE" }, "delete model failed"); if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || `delete model failed: ${res.status}`); } }
-export async function applyModelProfile(id: number): Promise<{ applied: ModelProfile; aiflow?: string; agents?: Record<string, string> }> { const res = await request(`${getApiBase()}/model-config/${id}/apply`, { method: "POST" }, "apply model failed", 130_000); const d = await res.json(); if (!res.ok) throw new Error((d as any)?.error || "apply model failed"); return d; }
-export async function syncAIFlowModels(): Promise<{ aiflow: string }> { const res = await request(`${getApiBase()}/model-config/sync-aiflow`, { method: "POST" }, "sync aiflow failed", 130_000); const d = await res.json(); if (!res.ok) throw new Error((d as any)?.error || "sync aiflow failed"); return d; }
+export async function applyModelProfile(id: number): Promise<{ applied: ModelProfile; aiflow?: string; agents?: Record<string, string> }> { const res = await request(`${getApiBase()}/model-config/${id}/apply`, { method: "POST" }, "set default model failed", 130_000); const d = await res.json(); if (!res.ok) throw new Error((d as any)?.error || "set default model failed"); return d; }
 
 // ---- OCR review-web：审核记录查询（wi-1793188513-b804，后端 GET /ocr/reviews）----
 // 只读接口（需登录）：审核记录列表（分页 / 状态筛选）+ 单条审核过程详情。
@@ -788,3 +789,14 @@ export async function rerunCard(cardId: number, mode: "resume" | "restart"): Pro
   if (!res.ok) throw new Error(data?.error || `重跑失败（HTTP ${res.status}）`);
   return (data?.result ?? data) as RerunResult;
 }
+
+// ---- Reviewer（ocr）运行时参数（board Agent 管理页；GET/PUT /reviewer-settings）----
+// 基准并发/总预算 + 弹性扩容参数：实际并发与总预算按改动文件数/仓库数扩容，受 scale_* 封顶；
+// effort ∈ "" | "low" | "medium" | "high"；留空/0 由后端按代码默认值处理。
+// 校验边界以后端为准（concurrency 1–32、timeout_sec 60–86400、llm_timeout_sec 30–86400、
+// scale_files_per_step ≥1、scale_max_concurrency 1–64、scale_sec_per_file/repo ≥0、
+// scale_max_timeout_sec ≥ timeout_sec 且 ≤86400）。
+// ⚠️ 不传 request 的 errorMsg：非 ok 时要读响应体里的 error 文案（同 rerunCard 的理由）。
+export interface ReviewerSettings { concurrency: number; timeout_sec: number; llm_timeout_sec: number; effort: string; scale_files_per_step: number; scale_max_concurrency: number; scale_sec_per_file: number; scale_sec_per_repo: number; scale_max_timeout_sec: number; updated_at?: string }
+export async function getReviewerSettings(): Promise<ReviewerSettings> { const res = await request(`${getApiBase()}/reviewer-settings`, undefined); const d = await res.json().catch(() => ({})); if (!res.ok) throw new Error(d?.error || `fetch reviewer settings failed: ${res.status}`); if (!d?.settings) throw new Error("fetch reviewer settings failed: 响应缺少 settings 字段"); return d.settings as ReviewerSettings; }
+export async function setReviewerSettings(s: Partial<ReviewerSettings>): Promise<ReviewerSettings> { const res = await request(`${getApiBase()}/reviewer-settings`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(s) }, undefined); const d = await res.json().catch(() => ({})); if (!res.ok) throw new Error(d?.error || `set reviewer settings failed: ${res.status}`); if (!d?.settings) throw new Error("set reviewer settings failed: 响应缺少 settings 字段"); return d.settings as ReviewerSettings; }

@@ -56,7 +56,7 @@ func (d *driver) tick() {
 		return // 无待处理进化单
 	}
 	log.Printf("evolve: picked task %s (%s, source=%s)", task.TaskNo, task.TargetName, task.Source)
-	d.refreshModelsFromProfile() // S8：active 模型档案 consumers 含 coder/reviewer → 本次执行生效
+	d.refreshModelsFromProfile() // S8：active 模型档案 → 本次执行生效（agent 级绑定优先）
 	d.runTask(&task)
 }
 
