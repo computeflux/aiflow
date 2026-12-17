@@ -79,3 +79,59 @@ func TestSyncPiWebModelsPrunesStaleManagedEntries(t *testing.T) {
 		t.Errorf("managed model id = %v, want Qwen3.8", m["id"])
 	}
 }
+
+// TestSyncOCRModelsProviderBindsReviewer 锁定 ocr config.json 顶层 provider 口径：
+// reviewer 绑定优先（board「Reviewer 模型」下拉）；绑定缺失/不在目录回退 active；
+// 都不可用不动既有值（不写悬空引用）。
+func TestSyncOCRModelsProviderBindsReviewer(t *testing.T) {
+	profiles := []db.ModelProfile{
+		{Name: "Coder", Model: "Qwen3.8", BaseURL: "http://a/v1"},
+		{Name: "deepseek", Model: "DeepCat/deepseek-v4.1-flash", BaseURL: "http://b/v1"},
+	}
+	newHome := func(t *testing.T, provider string) string {
+		t.Helper()
+		home := t.TempDir()
+		dir := filepath.Join(home, ".opencodereview")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(map[string]any{"provider": provider, "language": "Chinese"})
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return home
+	}
+	providerOf := func(t *testing.T, home string) string {
+		t.Helper()
+		cfg, err := readJSONFile(filepath.Join(home, ".opencodereview", "config.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, _ := cfg["provider"].(string)
+		return s
+	}
+
+	cases := []struct {
+		name     string
+		active   string
+		reviewer string
+		initial  string
+		want     string
+	}{
+		{"reviewer binding wins over active", "Coder", "deepseek", "model-managed/Coder", "model-managed/deepseek"},
+		{"no binding falls back to active", "Coder", "", "", "model-managed/Coder"},
+		{"binding missing from catalog falls back to active", "Coder", "gone", "model-managed/manual", "model-managed/Coder"},
+		{"nothing usable leaves existing provider untouched", "", "", "model-managed/manual", "model-managed/manual"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := newHome(t, tc.initial)
+			if _, err := syncOCRModels(profiles, home, tc.active, tc.reviewer, "test-key"); err != nil {
+				t.Fatalf("syncOCRModels: %v", err)
+			}
+			if got := providerOf(t, home); got != tc.want {
+				t.Errorf("provider = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

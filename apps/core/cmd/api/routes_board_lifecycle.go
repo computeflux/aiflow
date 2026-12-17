@@ -15,6 +15,7 @@ import (
 	"github.com/wetee/ai-workflow/internal/approval"
 	"github.com/wetee/ai-workflow/internal/authn"
 	"github.com/wetee/ai-workflow/internal/db"
+	"github.com/wetee/ai-workflow/internal/notify"
 	"github.com/wetee/ai-workflow/internal/workitem"
 )
 
@@ -250,6 +251,25 @@ func registerBoardCardLifecycleRoutes(
 			"outcome": outcome, "work_item": item.No, "status_path": path,
 			"evolve_task": item.EvolveTaskNo, "reason": reason,
 		})
+		// S4 看板事件：手动收口 → #ops-alerts（done=卡片完成 / review=需要review / reject=驳回）。
+		// 自动链路的完成通知在 workitem.Feedback（shipped 时）；这里只补人工收口路径。
+		// Category 用于 Telegram 订阅过滤（ops/ai-bots 勾选）；reject 未分类 → 广播。
+		if deps.notifier != nil {
+			title, level, category := "📋 卡片驳回："+card.Title, "info", ""
+			switch outcome {
+			case workitem.FinishOutcomeDone:
+				title, level, category = "✅ 卡片完成（手动）："+card.Title, "info", notify.CategoryDone
+			case workitem.FinishOutcomeReview:
+				title, level, category = "🔍 需要review："+card.Title, "warning", notify.CategoryReview
+			}
+			_ = deps.notifier.SendAlert(ctx, notify.Alert{
+				Title: title,
+				Body: fmt.Sprintf("看板手动收口 outcome=%s（工作项 %s，进化单 %s，操作人 %s）\n原因：%s",
+					outcome, item.No, item.EvolveTaskNo, actor, reason),
+				Level:    level,
+				Category: category,
+			})
+		}
 		log.Printf("card %d manually finished: outcome=%s work_item=%s path=%v", card.ID, outcome, item.No, path)
 		ctx.JSON(http.StatusOK, gin.H{"ok": true, "work_item": item.No, "status": target, "path": path})
 	})

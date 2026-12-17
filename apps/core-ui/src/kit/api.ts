@@ -187,6 +187,49 @@ export function deleteAIBot(id: string): Promise<{ ok: boolean }> {
   return authRequest(`/ai-bots/${id}`, { method: "DELETE" });
 }
 
+// ---- 消息订阅（ops/ai-bots 账号 → 订阅哪些看板事件消息类别）----
+// workflow-api /notify/subscriptions（core 自有表 notify_subscriptions，admin 门控）：
+// 无记录 = 收全部（默认）；categories 为逗号分隔子集。Telegram 通知器 60s 缓存，
+// 改动 ≤60s 生效；静态 NOTIFY_TELEGRAM_CHATS（群）不参与过滤。
+export const NOTIFY_CATEGORIES = [
+  { key: "error", label: "执行错误" },
+  { key: "review", label: "需要审批" },
+  { key: "decision", label: "审批决策" },
+  { key: "done", label: "卡片完成" },
+] as const;
+
+export interface NotifySubscription {
+  id: number;
+  channel: string;
+  platform_user_id: string;
+  categories: string; // 逗号分隔子集；空 = 全部（API 以删记录表达）
+  updated_by: string;
+  updated_at: string;
+}
+
+export async function listNotifySubscriptions(): Promise<NotifySubscription[]> {
+  const res = await request(`${getApiBase()}/notify/subscriptions`, undefined, "fetch notify subscriptions failed");
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}));
+    throw new Error(e.error || `fetch notify subscriptions failed: ${res.status}`);
+  }
+  const data = await res.json();
+  return data?.subscriptions ?? [];
+}
+
+// categories 空数组 = 恢复默认（收全部，后端删记录）。
+export async function setNotifySubscriptions(chat: string, categories: string[]): Promise<void> {
+  const res = await request(`${getApiBase()}/notify/subscriptions/${encodeURIComponent(chat)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ channel: "telegram", categories }),
+  }, "save notify subscriptions failed");
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}));
+    throw new Error(e.error || `save notify subscriptions failed: ${res.status}`);
+  }
+}
+
 // 通用 GET（走 request：自动带 Bearer + 401 静默续期）。供页面本地 fetch 复用。
 export async function apiGet(path: string): Promise<any> {
   const res = await request(`${getApiBase()}${path}`, undefined, `fetch ${path} failed`);

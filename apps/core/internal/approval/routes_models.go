@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -304,7 +305,8 @@ func (s *Store) listSyncAgentProfiles() ([]db.ModelProfile, error) {
 }
 
 // SyncAgentsToFrameworks 把 agent 模型目录（sync_agents=1 档案）同步到 pi-web/ocr
-// 宿主配置（ai-flow 由 pushAIBot 另走 /models）。active 档案名用于默认模型/enabledModels。
+// 宿主配置（ai-flow 由 pushAIBot 另走 /models）。active 档案名用于默认模型/enabledModels；
+// reviewer 绑定档案用于 ocr config.json 顶层 provider（跟随 board「Reviewer 模型」下拉）。
 func (s *Store) SyncAgentsToFrameworks() (map[string]string, error) {
 	profiles, err := s.listSyncAgentProfiles()
 	if err != nil {
@@ -319,7 +321,32 @@ func (s *Store) SyncAgentsToFrameworks() (map[string]string, error) {
 	if p, err := s.ActiveModelConfig(); err == nil && p != nil {
 		activeName = p.Name
 	}
-	return SyncAgentsCatalog(profiles, hostHome, activeName, fallbackKey), nil
+	return SyncAgentsCatalog(profiles, hostHome, activeName, s.reviewerProfileName(), fallbackKey), nil
+}
+
+// reviewerProfileName 按 S8.2 口径解析 reviewer 绑定的模型档案名（与 evolve-driver
+// d.agent("reviewer", AGENT_BINDING_REVIEWER) 同链路）：agent_bindings(role=reviewer)
+// → agents_registry.config.model_profile；绑定缺失/agent 未注册/档案名为空时回退
+// env（AGENT_BINDING_REVIEWER，默认 ocr）。返回空串 = 无绑定（调用方回退 active）。
+func (s *Store) reviewerProfileName() string {
+	lookup := func(name string) string {
+		var a db.AgentRegistry
+		if err := s.db.Where("name = ?", name).First(&a).Error; err != nil {
+			return ""
+		}
+		return AgentModelProfile(a.Config)
+	}
+	var b db.AgentBinding
+	if err := s.db.Where("role = ?", "reviewer").First(&b).Error; err == nil && strings.TrimSpace(b.AgentName) != "" {
+		if p := lookup(b.AgentName); p != "" {
+			return p
+		}
+	}
+	name := strings.TrimSpace(os.Getenv("AGENT_BINDING_REVIEWER"))
+	if name == "" {
+		name = "ocr"
+	}
+	return lookup(name)
 }
 
 // ActiveModelConfig 返回当前 active 档案（无 active 时 nil，调用方保持 env

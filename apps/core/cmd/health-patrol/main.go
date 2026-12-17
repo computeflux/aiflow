@@ -56,7 +56,7 @@ func main() {
 	if err := deploy.EnsureOpsTables(database); err != nil {
 		log.Fatalf("ensure ops tables: %v", err)
 	}
-	notifier := notify.New()
+	notifier := notify.New(notify.WithDB(database))
 
 	// health 探针（compose healthcheck）
 	go func() {

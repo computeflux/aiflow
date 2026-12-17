@@ -4,7 +4,10 @@ import {
   createAIBot,
   deleteAIBot,
   listAIBots,
+  listNotifySubscriptions,
+  setNotifySubscriptions,
   updateAIBot,
+  NOTIFY_CATEGORIES,
   type AIBotAccount,
   type AIBotInput,
 } from "../api";
@@ -13,6 +16,7 @@ import { useAsync, useAuth } from "../hooks";
 const CHANNELS = ["telegram", "discord", "feishu", "slack", "wecom", "matrix", "line", "onebot"];
 const CUSTOM_CHANNEL = "__custom__";
 const ROLE_OPTIONS = ["user", "board_approver", "admin"];
+const NOTIFY_ALL_KEYS = NOTIFY_CATEGORIES.map((c) => c.key) as string[];
 
 function fmtTime(iso: string): string {
   const d = new Date(iso);
@@ -49,6 +53,29 @@ export function AIBots() {
   const [submitting, setSubmitting] = useState(false);
 
   const isAdmin = !!isConnected && user?.roles.includes("admin");
+
+  // 消息订阅（仅 telegram 账号）：key = 去 "telegram:" 前缀的 platform_user_id，
+  // value = 勾选类别；无记录 = 收全部（展示为全勾）。改动 ≤60s 生效（通知器缓存）。
+  const [subs, setSubs] = useState<Record<string, string[]>>({});
+  const [subSaving, setSubSaving] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    listNotifySubscriptions()
+      .then((list) => {
+        const m: Record<string, string[]> = {};
+        for (const s of list) {
+          if (s.channel !== "telegram") continue;
+          m[s.platform_user_id.replace(/^telegram:/, "")] = s.categories
+            ? s.categories.split(",").filter(Boolean)
+            : [];
+        }
+        setSubs(m);
+      })
+      .catch(() => {
+        /* 订阅读取失败不阻断账号列表（默认展示全勾 = 收全部） */
+      });
+  }, [isAdmin]);
 
   const { data, loading, error, reload: load, setError } = useAsync<{ items: AIBotAccount[] }>(
     async () => {
@@ -180,13 +207,44 @@ export function AIBots() {
     }
   };
 
+  // 订阅切换：无记录/全勾 = 收全部；全勾时保存发空数组（后端删记录恢复默认）。
+  // 至少保留一类：后端无法表达「一类不收」（空 = 全部），全不勾会回到全收，故拦截。
+  const subsFor = (bot: AIBotAccount): string[] =>
+    subs[bot.platform_user_id.replace(/^telegram:/, "")] ?? NOTIFY_ALL_KEYS;
+
+  const toggleSub = async (bot: AIBotAccount, key: string) => {
+    const chat = bot.platform_user_id.replace(/^telegram:/, "");
+    const cur = subsFor(bot);
+    const next = cur.includes(key) ? cur.filter((k) => k !== key) : [...cur, key];
+    if (next.length === 0) {
+      setError("至少保留一类消息（不订阅 = 收全部；如需静默请停用该账号）");
+      return;
+    }
+    setSubSaving(chat);
+    setError(null);
+    try {
+      await setNotifySubscriptions(chat, next.length === NOTIFY_ALL_KEYS.length ? [] : next);
+      setSubs((prev) => {
+        const m = { ...prev };
+        if (next.length === NOTIFY_ALL_KEYS.length) delete m[chat];
+        else m[chat] = next;
+        return m;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubSaving(null);
+    }
+  };
+
   return (
     <div className="flex-1 p-4 overflow-y-auto">
       <header className="mb-8 flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tighter uppercase">AI Bot 账户</h1>
           <p className="mt-1 text-sm text-(--text-muted)">
-            渠道原生账号（不绑定 auth 用户）：控制哪些渠道用户可查看看板 / 修改卡片
+            渠道原生账号（不绑定 auth 用户）：控制哪些渠道用户可查看看板 / 修改卡片；
+            Telegram 账号可勾选订阅的消息类别（执行错误 / 需要审批 / 审批决策 / 卡片完成），不订阅 = 收全部，改动 ≤60s 生效
           </p>
         </div>
         <button
@@ -384,6 +442,7 @@ export function AIBots() {
                 <th className="px-4 py-2 text-left">角色</th>
                 <th className="px-4 py-2 text-left">查看</th>
                 <th className="px-4 py-2 text-left">修改</th>
+                <th className="px-4 py-2 text-left">消息订阅</th>
                 <th className="px-4 py-2 text-left">状态</th>
                 <th className="px-4 py-2 text-left">更新时间</th>
                 <th className="px-4 py-2 text-right">操作</th>
@@ -416,6 +475,35 @@ export function AIBots() {
                   </td>
                   <td className="px-4 py-2 text-xs">
                     <BoolCell value={bot.can_write} />
+                  </td>
+                  <td className="px-4 py-2">
+                    {bot.channel === "telegram" ? (
+                      <div className="flex flex-wrap gap-1">
+                        {NOTIFY_CATEGORIES.map((c) => {
+                          const on = subsFor(bot).includes(c.key);
+                          return (
+                            <button
+                              key={c.key}
+                              type="button"
+                              disabled={subSaving === bot.platform_user_id.replace(/^telegram:/, "")}
+                              onClick={() => void toggleSub(bot, c.key)}
+                              title={on ? `点击退订「${c.label}」` : `点击订阅「${c.label}」`}
+                              className={`px-2 py-0.5 text-[10px] font-bold border transition disabled:opacity-50 ${
+                                on
+                                  ? "border-white bg-(--accent) text-(--accent-foreground)"
+                                  : "border-(--border-subtle) text-(--text-muted) hover:bg-(--bg-elevated)"
+                              }`}
+                            >
+                              {c.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <span className="text-[10px] text-(--text-muted)" title="消息订阅目前仅支持 Telegram 账号">
+                        仅 Telegram
+                      </span>
+                    )}
                   </td>
                   <td className="px-4 py-2 text-xs">
                     <span className={bot.enabled ? "text-green-400" : "text-red-400"}>

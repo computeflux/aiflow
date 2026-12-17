@@ -74,8 +74,9 @@ func Open(cfg *config.Config) (*DB, error) {
 		&FollowTarget{},
 		&LikeJob{},
 		&ErrorLog{},
-		&WorkItem{},         // S9 统一工作项（docs/plan/S9-统一工作项流水线.md）
-		&ReviewerSettings{}, // reviewer 运行时参数（board UI 维护，单行 id=1）
+		&WorkItem{},           // S9 统一工作项（docs/plan/S9-统一工作项流水线.md）
+		&ReviewerSettings{},   // reviewer 运行时参数（board UI 维护，单行 id=1）
+		&NotifySubscription{}, // 通知订阅（ops/ai-bots 账号 → 消息类别；notify Telegram 过滤）
 	); err != nil {
 		return nil, fmt.Errorf("migrate database: %w", err)
 	}

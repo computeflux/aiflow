@@ -259,8 +259,7 @@ func (d *driver) cancel(task *db.EvolveTask, reason string) {
 func (d *driver) rejectToHuman(task *db.EvolveTask, stage, reason string) {
 	_ = d.store.CreateIntervention(d.ctx(), task.TargetName, "manual",
 		fmt.Sprintf("进化单 %s 在 %s 阶段打回：%s", task.TaskNo, stage, reason))
-	d.notify.SendAlert(d.ctx(), notify.Alert{
-		Title: fmt.Sprintf("进化单打回 %s（%s）", task.TaskNo, stage), Body: reason, Level: "critical"})
+	// 告警由 failTask 统一发（避免同一失败双通知）
 	d.failTask(task, stage, reason)
 }
 
@@ -274,6 +273,17 @@ func (d *driver) failTask(task *db.EvolveTask, stage, reason string) {
 	d.store.Log(d.ctx(), "evolve-driver", "task_failed", task.TaskNo, map[string]any{
 		"stage": stage, "reason": reason, "target": task.TargetName,
 	})
+	// S4 看板事件：执行失败 → #ops-alerts。failTask 是所有失败路径的统一出口
+	// （worktree/empty-diff/rejectToHuman…），每笔失败恰好一条通知；含「转人工」指引。
+	if d.notify != nil {
+		_ = d.notify.SendAlert(d.ctx(), notify.Alert{
+			Title: fmt.Sprintf("进化单执行失败 %s（%s）", task.TaskNo, stage),
+			Body: fmt.Sprintf("target=%s\n%s\n卡片留在 In Progress，待人工处理：忽略审核 / 续接执行 / 终止。",
+				task.TargetName, tail(reason, 500)),
+			Level:    "critical",
+			Category: notify.CategoryError,
+		})
+	}
 	log.Printf("evolve %s: FAILED(%s): %s → 卡片留在 In Progress，等人工选 忽略审核/续接执行/终止",
 		task.TaskNo, stage, tail(reason, 200))
 }

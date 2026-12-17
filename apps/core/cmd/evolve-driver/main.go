@@ -184,7 +184,7 @@ func main() {
 		log.Fatalf("failed to load approval config: %v", err)
 	}
 	// evolve-driver 不处理 workflow_signal 审批单（S2 桥在 api 侧），无 Signal 能力
-	store := approval.New(database, apvCfg, notify.New(), nil, nil)
+	store := approval.New(database, apvCfg, notify.New(notify.WithDB(database.DB)), nil, nil)
 	if err := store.EnsureSchema(); err != nil {
 		log.Fatalf("ensure approval schema: %v", err)
 	}
@@ -192,7 +192,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("docker client: %v", err)
 	}
-	d := &driver{db: database, store: store, docker: docker, cfg: cfg, notify: notify.New()}
+	d := &driver{db: database, store: store, docker: docker, cfg: cfg, notify: notify.New(notify.WithDB(database.DB))}
 	d.ensureEvolveColumns() // 幂等补列 pr_url/pr_error（旧库升级）
 	d.prEnabled = strings.TrimSpace(os.Getenv("GITHUB_TOKEN")) != ""
 	switch cfg.MergeMode {

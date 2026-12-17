@@ -93,7 +93,7 @@ func runDaemon(cfg *Config) {
 	if err := database.AutoMigrate(&db.BoardCard{}); err != nil {
 		log.Fatalf("ensure board_cards schema: %v", err)
 	}
-	nt := notify.New()
+	nt := notify.New(notify.WithDB(database))
 	var llmClient *llm.Client
 	if cfg.OpenAIAPIKey != "" {
 		llmClient = llm.NewClient(cfg.OpenAIAPIKey, cfg.OpenAIBaseURL, "", cfg.LLMModel)
@@ -179,7 +179,7 @@ func runOnce(cfg *Config, which string) {
 	if err := store.EnsureSchema(); err != nil {
 		log.Fatalf("ensure work_items schema: %v", err)
 	}
-	nt := notify.New()
+	nt := notify.New(notify.WithDB(database))
 	var llmClient *llm.Client
 	if cfg.OpenAIAPIKey != "" {
 		llmClient = llm.NewClient(cfg.OpenAIAPIKey, cfg.OpenAIBaseURL, "", cfg.LLMModel)

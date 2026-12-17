@@ -35,8 +35,9 @@ import (
 //     （api 容器只读挂载）且给了 webURL/webPass → 降级走 pi-web PUT /api/models-config
 //     HTTP 推送（仅 models.json，即时生效；enabledModels scope 由 evolve-driver 的
 //     周期同步补齐）；
-//   - ocr：宿主文件直写（无 HTTP 接口）。
-func SyncAgentsCatalog(profiles []db.ModelProfile, hostHome, activeName, fallbackKey string) map[string]string {
+//   - ocr：宿主文件直写（无 HTTP 接口）；顶层 provider 跟随 reviewer 绑定档案
+//     （reviewerProfile，空则回退 activeName）。
+func SyncAgentsCatalog(profiles []db.ModelProfile, hostHome, activeName, reviewerProfile, fallbackKey string) map[string]string {
 	res := map[string]string{}
 	msg, err := syncPiWebModels(profiles, hostHome, activeName, fallbackKey)
 	if err != nil && piWebPushURL() != "" {
@@ -50,7 +51,7 @@ func SyncAgentsCatalog(profiles []db.ModelProfile, hostHome, activeName, fallbac
 	} else {
 		res["pi-web"] = msg
 	}
-	if msg, err := syncOCRModels(profiles, hostHome, activeName, fallbackKey); err != nil {
+	if msg, err := syncOCRModels(profiles, hostHome, activeName, reviewerProfile, fallbackKey); err != nil {
 		res["ocr"] = "失败：" + err.Error()
 	} else {
 		res["ocr"] = msg
@@ -341,7 +342,11 @@ func syncPiWebModels(ps []db.ModelProfile, hostHome, activeName, fallbackKey str
 // 每档案独立 endpoint → 拆成 per-profile 子 provider（model-managed/<档案名>，字段结构
 // 与 ocrProviderEntry 一致）；父 provider "model-managed" 只聚合 models 列表，默认 model
 // 指向 active 档案的子 provider（单 provider 单 url 无法容纳多 base_url 的档案集）。
-func syncOCRModels(ps []db.ModelProfile, hostHome, activeName, fallbackKey string) (string, error) {
+// 顶层 provider（OCR 自身默认，手动跑 ocr 时生效）跟随 reviewer 绑定：
+// reviewerProfile 优先；绑定档案不在同步目录（被删/未勾 agent 目录）或未绑定
+// → 回退 active 档案（与 evolve-driver resolveAgentModel「绑定 > active」同口径）；
+// 两者都不可用 → 不动既有值（避免写悬空引用）。
+func syncOCRModels(ps []db.ModelProfile, hostHome, activeName, reviewerProfile, fallbackKey string) (string, error) {
 	if strings.TrimSpace(hostHome) == "" {
 		return "", fmt.Errorf("CODER_HOST_HOME 未配置")
 	}
@@ -388,6 +393,22 @@ func syncOCRModels(ps []db.ModelProfile, hostHome, activeName, fallbackKey strin
 	}
 	cps[managedProviderName] = entry
 	cfg["custom_providers"] = cps
+	// 顶层 provider：reviewer 绑定优先，回退 active；都不可用则保持原值（见函数头注释）
+	setProvider := func(name string) bool {
+		if name == "" {
+			return false
+		}
+		for _, p := range ps {
+			if p.Name == name {
+				cfg["provider"] = managedProviderName + "/" + p.Name
+				return true
+			}
+		}
+		return false
+	}
+	if !setProvider(reviewerProfile) {
+		setProvider(activeName)
+	}
 	if err := writeJSONFileAtomic(path, cfg); err != nil {
 		return "", err
 	}

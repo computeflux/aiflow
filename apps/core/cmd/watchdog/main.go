@@ -66,7 +66,7 @@ func main() {
 	}
 	defer agentC.Close()
 
-	notifier := notify.New()
+	notifier := notify.New(notify.WithDB(database.DB))
 
 	// health 探针（compose healthcheck）
 	go func() {

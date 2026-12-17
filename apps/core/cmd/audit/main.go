@@ -102,7 +102,7 @@ func main() {
 		log.Fatalf("failed to load approval config: %v", err)
 	}
 	// audit 不处理 workflow_signal 审批单（S2 桥在 api 侧），无 Signal 能力
-	nt := notify.New()
+	nt := notify.New(notify.WithDB(database.DB))
 	store := approval.New(database, apvCfg, nt, nil, nil)
 	if err := store.EnsureSchema(); err != nil {
 		log.Fatalf("ensure approval schema: %v", err)

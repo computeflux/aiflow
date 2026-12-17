@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/wetee/ai-workflow/internal/db"
@@ -80,6 +81,22 @@ func Feedback(ctx context.Context, store *Store, w ScoreWeights, nt notify.Notif
 			backfillErrorLogs(ctx, store, &item)
 			syncCardAfterItemTransition(ctx, store, &item) // 关联看板卡：状态+列对齐（定列见 CardLane）
 			res.Shipped++
+			// S4 看板事件：卡片完成（自动链路：进化单 released → 工作项 shipped）→ #ops-alerts(info)。
+			// shipped 是终结态（OpenWithEvolveTask 不再扫到），每卡只发一次；
+			// 尚未合入 main 时卡会先停在 Review（CardLane 红线），消息里注明避免误解。
+			if nt != nil {
+				mergeNote := ""
+				if strings.TrimSpace(task.MergeCommit) == "" {
+					mergeNote = "；代码尚未合入 main，卡将先停在 Review，合入后自动进 Done"
+				}
+				_ = nt.SendAlert(ctx, notify.Alert{
+					Title: fmt.Sprintf("✅ 卡片完成：%s", item.Title),
+					Body: fmt.Sprintf("工作项 %s（进化单 %s，target=%s）已验收上线%s",
+						item.No, item.EvolveTaskNo, item.TargetName, mergeNote),
+					Level:    "info",
+					Category: notify.CategoryDone,
+				})
+			}
 
 		case db.EvolveTaskApproving:
 			// 审批单已通过（灰度中）→ approved；仍待审批 → in_review。
@@ -187,9 +204,10 @@ func requeueAtP0(ctx context.Context, store *Store, item *db.WorkItem, w ScoreWe
 			"status": StatusRejected, "rollback_count": item.RollbackCount + 1, "updated_at": time.Now(),
 		})
 		_ = nt.SendAlert(ctx, notify.Alert{
-			Title: fmt.Sprintf("工作项 %s 灰度回滚 %d 次，自动重修已停", item.No, item.RollbackCount+1),
-			Body:  fmt.Sprintf("target=%s 的修复反复灰度失败（重修上限 %d），自动重修已停，需在看板重新 hand-off。%s", item.TargetName, maxRollbackRequeues, item.Title),
-			Level: "critical",
+			Title:    fmt.Sprintf("工作项 %s 灰度回滚 %d 次，自动重修已停", item.No, item.RollbackCount+1),
+			Body:     fmt.Sprintf("target=%s 的修复反复灰度失败（重修上限 %d），自动重修已停，需在看板重新 hand-off。%s", item.TargetName, maxRollbackRequeues, item.Title),
+			Level:    "critical",
+			Category: notify.CategoryError,
 		})
 		return StatusRejected
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -167,6 +168,12 @@ func (s *Store) setAgentModel(ctx *gin.Context) {
 		return
 	}
 	s.Log(ctx, actorOf(ctx), "agent_model_set", name, gin.H{"model_profile": profileName})
+	// S8.1/S8.2：绑定变更后立即同步宿主目录——ocr config.json 顶层 provider 跟随
+	// reviewer 绑定（/ops/ocr-reviews「Reviewer 模型」下拉即改即生效）。
+	// best-effort：同步失败不阻断请求，evolve-driver 5 分钟兜底 ticker 会收敛。
+	if _, serr := s.SyncAgentsToFrameworks(); serr != nil {
+		log.Printf("WARN: setAgentModel(%s): sync frameworks: %v", name, serr)
+	}
 	ctx.JSON(http.StatusOK, gin.H{"ok": true, "agent": name, "model_profile": profileName})
 }
 

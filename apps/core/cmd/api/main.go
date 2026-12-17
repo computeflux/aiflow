@@ -97,7 +97,7 @@ func main() {
 	// S1 进化闭环：审批卡点 + Agent 绑定 + 进化单（docs/plan/S1-进化闭环.md §3.2）。
 	// S2 §3.2：kind=workflow_signal 的审批单 approve/reject → Temporal Signal（agent-prod client）
 	// S3 §3.1：brk 传入 approval（灰度联动：灰度恶化回滚时 open 该 skill 熔断）。
-	notifyInst := notify.New()
+	notifyInst := notify.New(notify.WithDB(database.DB))
 	brk := circuitbreaker.NewRegistry(database)
 	apvStore := approval.New(database, approval.LoadConfig(), notifyInst, approvalSignalSender{c: agentC}, brk)
 	if err := apvStore.EnsureSchema(); err != nil {
@@ -190,6 +190,8 @@ func main() {
 	approval.RegisterModelRoutes(r, apvStore, requireAuth())
 	// OCR review-web 数据支撑（wi-1793175196-bd90）：审核记录列表（分页/筛选）+ 单条审核过程详情。
 	registerOCRReviewRoutes(r, database, requireAuth())
+	// ---- 消息订阅（ops/ai-bots 账号 → 订阅哪些看板事件消息类别；notify_subscriptions core 自有表）----
+	registerNotifyRoutes(r, database, requireAuth, requireRole)
 
 	// ---- S5 运维中心「运行服务总览」（wi-1792321102）：服务列表/详情/重启/停止/回滚/改参 ----
 	// API 容器经 Docker Engine API 操作容器（distroless 无 docker CLI）；

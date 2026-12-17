@@ -159,7 +159,7 @@ func (d *driver) runTask(task *db.EvolveTask) {
 			_ = d.store.CreateIntervention(d.ctx(), task.TargetName, "manual",
 				fmt.Sprintf("进化单 %s 越界打回：%s", task.TaskNo, sc.Violation))
 			d.notify.SendAlert(d.ctx(), notify.Alert{
-				Title: fmt.Sprintf("进化单越界 %s", task.TaskNo), Body: sc.Violation, Level: "critical"})
+				Title: fmt.Sprintf("进化单越界 %s", task.TaskNo), Body: sc.Violation, Level: "critical", Category: notify.CategoryError})
 			d.cancel(task, "scope violation: "+sc.Violation)
 			return
 		}
@@ -226,9 +226,8 @@ func (d *driver) runTask(task *db.EvolveTask) {
 			if attempt == d.cfg.MaxRounds {
 				_ = d.store.CreateIntervention(d.ctx(), task.TargetName, "manual",
 					fmt.Sprintf("进化单 %s 审核打回（%d 轮后转人工）：\n%s", task.TaskNo, d.cfg.MaxRounds, errReviewJSON))
-				d.notify.SendAlert(d.ctx(), notify.Alert{
-					Title: fmt.Sprintf("进化单审核打回 %s", task.TaskNo), Body: fmt.Sprintf("reviewer error 级评论，%d 轮自动修复后仍未通过，转人工处理。", d.cfg.MaxRounds), Level: "critical"})
-				d.failTask(task, "review", fmt.Sprintf("审核打回（%d 轮后仍未通过）：%s", d.cfg.MaxRounds, errReviewJSON))
+				// 告警由 failTask 统一发（reason 已含轮次与评论明细）
+				d.failTask(task, "review", fmt.Sprintf("审核打回（%d 轮后仍未通过，转人工）：%s", d.cfg.MaxRounds, errReviewJSON))
 				return
 			}
 			lastFeedback = "上一轮 reviewer 的 error 级评论（必须逐条修复）：\n" + errReviewJSON
@@ -283,11 +282,8 @@ func (d *driver) runTask(task *db.EvolveTask) {
 				reason := strings.TrimSpace(sandboxFail + "\n" + ciFail)
 				_ = d.store.CreateIntervention(d.ctx(), task.TargetName, "manual",
 					fmt.Sprintf("进化单 %s 测试打回（%d 轮后转人工）：\n%s", task.TaskNo, d.cfg.MaxRounds, reason))
-				d.notify.SendAlert(d.ctx(), notify.Alert{
-					Title: fmt.Sprintf("进化单测试打回 %s", task.TaskNo),
-					Body:  fmt.Sprintf("沙箱/CI 未全绿，%d 轮自动修复后仍未通过，转人工处理。", d.cfg.MaxRounds),
-					Level: "critical"})
-				d.rejectToHuman(task, "ci", tail(reason, 500))
+				// 告警由 failTask 统一发；轮次/转人工上下文并入 reason 保留
+				d.rejectToHuman(task, "ci", fmt.Sprintf("沙箱/CI 未全绿，%d 轮自动修复后仍未通过，转人工：\n%s", d.cfg.MaxRounds, tail(reason, 500)))
 				return
 			}
 			lastFeedback = strings.TrimSpace(sandboxFail + "\n" + ciFail)

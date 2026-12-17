@@ -81,7 +81,12 @@ func main() {
 			fatalf("ensure ops tables: %v", err)
 		}
 	}
-	notifier := notify.New()
+	// DB 可用时 Telegram 收件人动态取自 auth_ai_bot_accounts（降级场景仅 env 静态列表）
+	var ntOpts []notify.Option
+	if database != nil {
+		ntOpts = append(ntOpts, notify.WithDB(database))
+	}
+	notifier := notify.New(ntOpts...)
 
 	switch args[0] {
 	case "inventory":
